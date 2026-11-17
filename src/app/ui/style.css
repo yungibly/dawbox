@@ -1,0 +1,413 @@
+:root {
+  --bg: #16171a;
+  --panel: #1d1f23;
+  --raised: #262930;
+  --line: #2c2f36;
+  --text: #e9eaed;
+  --dim: #8d919b;
+  --accent: #5cc8ff;
+  --clip: #24465a;
+  --danger: #ff6b6b;
+  --strip: 320px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+  overflow: hidden;
+}
+
+button, input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 4px 10px;
+}
+
+button:hover { border-color: #454953; }
+button:active { background: #30343c; }
+button:disabled { opacity: 0.4; }
+
+input[type="number"], input[type="text"] {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 3px 5px;
+  width: 58px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+input:focus, button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 0;
+}
+
+/* The top bar ------------------------------------------------------------- */
+
+#bar {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 8px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.group label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--dim);
+}
+
+.group label.check { color: var(--text); }
+.spacer { flex: 1; }
+
+.round {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 13px;
+  line-height: 1;
+}
+
+#play::before { content: "\25B6\FE0E"; }
+#play.playing { background: var(--accent); color: #0b1a22; border-color: var(--accent); }
+#play.playing::before { content: "\25A0\FE0E"; }
+
+#position {
+  min-width: 52px;
+  font: 600 16px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#name {
+  color: var(--dim);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#name.unsaved::after { content: " \2022"; color: var(--accent); }
+
+/* Tracks ------------------------------------------------------------------ */
+
+#session {
+  flex: 1;
+  overflow-y: auto;
+}
+
+#content {
+  position: relative;
+  min-height: 100%;
+}
+
+.row {
+  display: flex;
+  border-bottom: 1px solid var(--line);
+}
+
+.strip {
+  flex: 0 0 var(--strip);
+  width: var(--strip);
+  padding: 8px 12px;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+}
+
+.lane {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  background-color: var(--bg);
+}
+
+#ruler-row { position: sticky; top: 0; z-index: 3; }
+#ruler-row .strip { padding: 0; }
+
+#ruler {
+  height: 22px;
+  background: var(--panel);
+  color: var(--dim);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+#ruler span {
+  position: absolute;
+  top: 5px;
+  padding-left: 4px;
+  border-left: 1px solid #3a3e47;
+  height: 17px;
+}
+
+.track .lane { min-height: 76px; }
+
+.title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.title .track-name {
+  flex: 1;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title input.track-name {
+  width: auto;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.x {
+  border: 0;
+  background: none;
+  padding: 0 3px;
+  color: var(--dim);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.x:hover { color: var(--danger); }
+
+.faders {
+  display: grid;
+  grid-template-columns: 28px 1fr 56px;
+  align-items: center;
+  gap: 3px 6px;
+  color: var(--dim);
+}
+
+.faders .value {
+  color: var(--text);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 14px;
+  margin: 0;
+  background: none;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 2px;
+  background: #3a3e47;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 11px;
+  height: 11px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: var(--text);
+}
+
+input[type="range"]:focus { outline: none; }
+input[type="range"]:focus::-webkit-slider-thumb { background: var(--accent); }
+
+.meter {
+  grid-column: 1 / -1;
+  height: 3px;
+  margin-top: 2px;
+  border-radius: 2px;
+  background: #24262b;
+  overflow: hidden;
+}
+
+.meter i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: linear-gradient(to right, #4fbf7f 0%, #4fbf7f 70%, #e6c34f 90%, #ff6b6b 100%);
+  background-size: var(--strip) 100%;
+}
+
+.plugins {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.plugin {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 8px;
+  border: 1px solid #3a4a55;
+  border-radius: 4px;
+  background: #1f2b33;
+  cursor: pointer;
+}
+
+.plugin:hover { border-color: var(--accent); }
+.plugin small { color: var(--dim); margin-left: 4px; }
+
+.add-plugin {
+  padding: 2px 8px;
+  color: var(--dim);
+}
+
+/* Clips, on a grid of bars. The grid's size is set from the script. */
+
+.track .lane {
+  background-image: linear-gradient(to right, #24272d 1px, transparent 1px);
+  background-size: var(--bar, 100%) 100%;
+}
+
+.clip {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  padding: 4px 6px;
+  border: 1px solid #3f7fa3;
+  border-radius: 4px;
+  background: var(--clip);
+  color: #cfe9f7;
+  font-size: 11px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.clip.looped { border-style: dashed; }
+
+#add-row .strip { padding: 10px 12px; }
+#add-row { border-bottom: 0; }
+
+#empty-hint {
+  display: flex;
+  align-items: center;
+  padding-left: 16px;
+  color: var(--dim);
+}
+
+/* The loop and the playhead, over the lanes. */
+
+#overlay {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--strip);
+  right: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+#loop-shade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(92, 200, 255, 0.07);
+  border-left: 1px solid rgba(92, 200, 255, 0.5);
+  border-right: 1px solid rgba(92, 200, 255, 0.5);
+}
+
+#loop-shade.off { display: none; }
+
+#playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  background: var(--text);
+  will-change: transform;
+}
+
+/* The master, and the line of messages under it ---------------------------- */
+
+#master {
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+}
+
+#master .lane {
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  background: var(--panel);
+  color: var(--dim);
+}
+
+#status {
+  min-height: 24px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#status.problem { color: var(--danger); }
+#status.notice { color: var(--accent); }
+
+/* The list that opens from a plugin "+". */
+
+#menu {
+  position: fixed;
+  z-index: 10;
+  min-width: 200px;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid #454953;
+  border-radius: 6px;
+  background: var(--raised);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+#menu button {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: none;
+  text-align: left;
+  padding: 5px 8px;
+}
+
+#menu button:hover { background: #343841; }
+#menu small { color: var(--dim); margin-left: 6px; }
+#menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+#menu p { margin: 4px 8px; color: var(--dim); max-width: 240px; white-space: normal; }

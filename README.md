@@ -1,0 +1,289 @@
+# dawbox
+
+A small host for testing plugins, built for agents first. It plays a
+*scenario* (a tempo, a loop, tracks of audio with plugins on them, automation)
+through plugins loaded straight from their build folders.
+
+It is not a DAW and does not want to be one. It exists so that plugins in
+development can be played in a real musical setting without going anywhere near
+the system plugin folders or the DAW that music is made in.
+
+- **Plugins are loaded from the exact file a scenario names.** Nothing is
+  scanned. Two builds of one plugin, same name and same ID, can sit on two
+  tracks of one scenario.
+- **VST3 only.** An Audio Unit can't be loaded from a chosen file: macOS hands
+  back whichever copy is installed system-wide. Logic can't see VST3 at all, so
+  nothing dawbox touches ever shows up there.
+- **Plugins get a real transport**: position, tempo, time signature, playing or
+  stopped, and a loop that jumps back the way a DAW's cycle does.
+- **The same scenario always renders the same audio**, as long as its plugins do.
+
+It comes in two parts that run the same engine:
+
+- **`dawbox`, the command line tool**, renders a scenario to a file and reports
+  on it. This is what agents use.
+- **dawbox, the window**, plays a scenario live, with a transport, a fader and
+  pan for each track, and each plugin's own editor. This is for listening.
+
+## Commands
+
+Run these from the repo root.
+
+| Command | What it does |
+| --- | --- |
+| `cmake --preset release` | Sets up the build. Once, and again after adding files. |
+| `cmake --build --preset release` | Builds the tool, the window, the probe plugin and the tests. |
+| `ctest --preset release` | Runs the tests. Takes a couple of seconds. |
+| `build/release/dawbox render <scenario.json> <out.wav>` | Plays a scenario and writes what comes out of the master. |
+| `build/release/dawbox params <plugin.vst3>` | Lists a plugin's parameters. |
+| `build/release/dawbox plugins` | Lists what is in dawbox's own plugin folder, and where the folder is. |
+| `build/release/dawbox install <plugin.vst3> [--as <label>]` | Copies a build into that folder, for the window to offer. |
+| `open build/release/dawbox_app_artefacts/Release/dawbox.app` | Opens the window. |
+
+`dev` in place of `release` gives a debug build with JUCE's assertions on: the
+one to use while changing dawbox itself.
+
+The tool's commands print a JSON report on standard output. Anything wrong is
+explained on standard error, naming the setting or file at fault, and the exit
+code is 1.
+
+## The window
+
+Open it, add a loop with **+ Add audio**, and press Space.
+
+- **Transport**: play and stop (Space), back to the start, the loop on or off
+  and where it runs, the tempo. Click the ruler to move the playhead.
+- **Each track**: a gain fader, a pan, a level meter, its clips on the
+  timeline, and its plugins. Double-click a fader to put it back to the middle,
+  or a name to change it.
+- **Plugins**: a track's **+** lists what is in dawbox's plugin folder, or
+  takes any `.vst3` file. Click a plugin's name to open its own window.
+- **Open, Save, Save As**: a session is a scenario file, the same kind the
+  command line tool renders. Saving writes each plugin's state into a file
+  beside it (`<name>-<track>-<slot>.state`) and brings any `params` the
+  scenario sets up to where they now stand.
+- **Reload** reads the open file again as it is on disk, for when something
+  else (an agent, say) has edited it.
+
+The first audio added to an empty session sets the loop to its own length.
+Clips are not stretched, so set the tempo to the loop's.
+
+**A rebuilt plugin is picked up by itself.** When the file of a plugin in the
+session changes on disk, dawbox loads the new build within a second or two,
+keeps the plugin's state, and puts its window back where it was.
+
+It plays through the Mac's current output, at whatever rate that is already
+running at, alongside everything else. It takes nothing over.
+
+What the window does not do yet: move or trim clips, draw automation, or play
+MIDI. Those are done by editing the scenario file, then pressing Reload.
+
+## dawbox's plugin folder
+
+`~/Library/Application Support/dawbox/Plugins` is the only place dawbox looks
+for plugins by itself, and nowhere a DAW looks. It can be as messy as
+development needs.
+
+```
+Plugins/REM.vst3                   the everyday build
+Plugins/softer-reverb/REM.vst3     another build, labelled "softer-reverb"
+```
+
+`dawbox install <plugin.vst3>` copies a build in, replacing the everyday one.
+With `--as <label>` it goes in a subfolder of that name instead, beside the
+others, so several versions of one plugin can be loaded at once. From the
+audio-plugins repo, `pnpm dawbox <plugin> [label]` builds and installs in one go.
+
+To remove a build, delete it from the folder. The environment variable
+`DAWBOX_PLUGINS` moves the folder, which the tests use.
+
+## Writing a scenario
+
+A scenario is one JSON file. Paths in it are relative to the file itself.
+
+```json
+{
+  "tempo": 120,
+  "loop": [0, 16],
+  "render": { "beats": 48, "tail": 4 },
+  "tracks": [
+    {
+      "name": "Keys",
+      "gain": -3,
+      "pan": 0,
+      "clips": [ { "file": "keys.wav", "at": 0 } ],
+      "plugins": [
+        {
+          "path": "../audio-plugins/build/release/plugins/rem/Rem_artefacts/Release/VST3/REM.vst3",
+          "state": "faded-tundra.state",
+          "params": { "mix": "80", "output": 0.5 },
+          "automation": { "mix": [[0, "100"], [8, "100"], [16, "40"]] }
+        }
+      ]
+    }
+  ],
+  "master": { "gain": 0, "plugins": [] }
+}
+```
+
+**Every position is in beats** (quarter notes) counted from 0. In 4/4, bar 1 is
+beat 0, bar 2 is beat 4, bar 3 is beat 8.
+
+Only what differs from the defaults needs writing. A setting dawbox doesn't
+know is an error, not something it quietly ignores.
+
+### The session
+
+| Setting | Default | |
+| --- | --- | --- |
+| `sampleRate` | 48000 | |
+| `blockSize` | 512 | The most samples a plugin is handed at once. |
+| `tempo` | 120 | One tempo for the whole scenario. Clips are not stretched to it. |
+| `timeSignature` | `[4, 4]` | |
+| `loop` | none | `[start, end]`. When playback reaches the end it jumps back to the start. |
+| `render.from` | 0 | Where playback starts. |
+| `render.beats` | to the end of the last clip | How long the transport runs. Required with a loop, or with a looped clip that has no length. |
+| `render.tail` | 0 | Seconds. After playing, the transport stops and this much more is rendered, to hear what rings on. |
+
+### Tracks and the master
+
+| Setting | Default | |
+| --- | --- | --- |
+| `name` | Track 1, Track 2... | Used in reports. |
+| `gain` | 0 | Decibels. |
+| `pan` | 0 | -1 is left, 1 is right. A balance control: in the centre both sides are untouched. |
+| `clips` | none | |
+| `plugins` | none | In the order the sound passes through them. |
+
+`master` takes `gain` and `plugins` only.
+
+### Clips
+
+| Setting | Default | |
+| --- | --- | --- |
+| `file` | required | WAV, AIFF, FLAC, or anything else macOS can read. |
+| `at` | 0 | Where it starts. |
+| `length` | the file's length | In beats. Shorter than the file cuts it off. |
+| `loop` | false | Repeats the file end to end for the whole `length`, or for ever without one. |
+
+A mono file plays on both sides. A file at another sample rate is converted and
+the report says so; set `sampleRate` to match the file to play it untouched.
+
+### Plugins
+
+| Setting | |
+| --- | --- |
+| `path` | The `.vst3` to load. Required. |
+| `state` | A file holding what the plugin itself writes when a host asks it to save (for a JUCE plugin, the bytes `getStateInformation` produces). This is how to load something that isn't a parameter, like a REM patch. The window writes these when it saves. |
+| `params` | Parameter settings, applied once, after the state. |
+| `automation` | Parameters drawn over time: a list of `[beat, value]` points for each. |
+
+**Naming a parameter**: use the ID it has in the plugin's source code (`"mix"`),
+which never changes. Its displayed name works too (`"Mix"`).
+`dawbox params <plugin>` lists the names.
+
+**Giving a value**: a number is the normalised value, 0 to 1. Text is the value
+as the plugin displays it: `"-3"` for -3 dB, `"80"` for 80 %. The report shows
+what the plugin made of each one.
+
+**Automation** moves in a straight line between points, and holds before the
+first and after the last. Two points on the same beat make a jump. It follows
+the song position, so it repeats each time round a loop. A plugin is told the
+new value once per block, as in most hosts: use a smaller `blockSize` for finer
+steps.
+
+## What a render is
+
+- The transport plays from `render.from` for `render.beats`, going round the
+  loop if there is one. Then it stops, and the tail is rendered with plugins
+  still running and no clips playing.
+- A block never straddles the end of the loop. It ends there, and the next one
+  starts at the loop's beginning, so plugins see shorter blocks now and then.
+- A plugin that reports latency is compensated for: other tracks wait for it,
+  and the delay is cut from the start of the file. A sound sits in the result
+  where it sits in the scenario.
+- Plugins start cold: created, given their state and settings, and played from
+  the first sample.
+- The file is 32-bit float, so levels over full scale arrive as they are.
+
+The window plays the same engine with three differences. It runs at the audio
+device's sample rate and buffer size, not the scenario's, converting files as
+needed. `render.from`, `render.beats` and `render.tail` are not used: it plays
+from wherever the playhead is until stopped. And plugin latency is not cut
+from the output, only evened out between tracks.
+
+## The report
+
+```json
+{
+  "output": "/Users/me/out/rem.wav",
+  "sampleRate": 48000.0,
+  "seconds": 28.0,
+  "samples": 1344000,
+  "playedSamples": 1152000,
+  "tailSamples": 192000,
+  "blockSize": 512,
+  "latencySamples": 96,
+  "channels": [
+    { "peakDb": -5.73, "rmsDb": -22.07, "overFullScale": 0, "nanOrInf": 0 },
+    { "peakDb": -3.65, "rmsDb": -21.62, "overFullScale": 0, "nanOrInf": 0 }
+  ],
+  "plugins": [
+    { "track": "Keys", "name": "REM", "version": "0.1.0", "path": "...", "latencySamples": 96, "params": { "mix": "80.0 %" } }
+  ],
+  "warnings": []
+}
+```
+
+`nanOrInf` counts broken samples, which should always be 0. `warnings` lists
+anything that was done for you and might matter, like converting a file's
+sample rate.
+
+For a closer look at a rendered file (spectrum, spectrogram, stats), use
+`pnpm audiotool` in the audio-plugins repo.
+
+## From the plugins repo
+
+In audio-plugins, `pnpm scenario <plugin> <scenario.json>` builds that plugin's
+VST3 and runs `dawbox render` on the scenario, so the render is always of the
+code as it stands. It expects dawbox's release build at
+`~/Code/dawbox/build/release/dawbox`, or wherever `DAWBOX` points.
+
+## Layout
+
+```
+src/engine/       everything that plays a scenario, shared by the tool, the
+                  window and the tests
+  Scenario        the scenario format: reading, checking and writing the JSON
+  Session         a scenario loaded and playable: transport, clips, mixer,
+                  automation, latency
+  Engine          the offline render, on top of a session
+  Controller      the open scenario playing live, driven by plain commands
+  PluginLoader    loading a .vst3 from its path, parameters, saved state
+  PluginFolder    dawbox's own plugin folder
+  AudioFile       reading audio for a session, writing WAV
+src/cli/          the dawbox command
+src/app/          the window: audio output, dialogs, plugin editor windows
+  ui/             the page the window shows: plain HTML, CSS and JavaScript,
+                  with a stand-in (mock.js) for previewing it in a browser
+tests/            EngineTests.cpp, and probe/: a plugin that reports what its
+                  host tells it, which the tests play through
+external/         JUCE, pinned as a git submodule
+build/, out/      generated; not committed
+```
+
+## Setting up on a new machine
+
+Needs Xcode, plus:
+
+```bash
+brew install cmake ninja
+```
+
+```bash
+git submodule update --init --depth 1
+```
+
+JUCE is dual-licensed: AGPLv3, or the commercial
+[JUCE 9 licence](https://juce.com/legal/juce-9-licence/). dawbox is a private
+tool and is not distributed.

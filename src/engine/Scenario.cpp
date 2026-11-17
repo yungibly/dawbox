@@ -1,0 +1,581 @@
+#include "Scenario.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace dawbox
+{
+
+namespace
+{
+
+//==============================================================================
+// Reading single values. `where` names the setting, for the error message.
+
+double toNumber (const juce::var& value, const juce::String& where)
+{
+    if (! (value.isInt() || value.isInt64() || value.isDouble()))
+        throw Failure (where + " must be a number");
+
+    const auto number = static_cast<double> (value);
+
+    if (! std::isfinite (number))
+        throw Failure (where + " must be a finite number");
+
+    return number;
+}
+
+double toNumberWithin (const juce::var& value, double lowest, double highest, const juce::String& where)
+{
+    const auto number = toNumber (value, where);
+
+    if (number < lowest || number > highest)
+        throw Failure (where + " is " + juce::String (number) + "; it must be between "
+                       + juce::String (lowest) + " and " + juce::String (highest));
+
+    return number;
+}
+
+int toWholeNumberWithin (const juce::var& value, int lowest, int highest, const juce::String& where)
+{
+    const auto number = toNumberWithin (value, lowest, highest, where);
+
+    if (std::floor (number) != number)
+        throw Failure (where + " must be a whole number");
+
+    return static_cast<int> (number);
+}
+
+/** A place on the timeline, in beats from 0. */
+double toPosition (const juce::var& value, const juce::String& where)
+{
+    const auto beats = toNumber (value, where);
+
+    if (beats < 0.0)
+        throw Failure (where + " is " + juce::String (beats) + "; positions are in beats counted from 0, so can't be negative");
+
+    return beats;
+}
+
+double toLength (const juce::var& value, const juce::String& where)
+{
+    const auto beats = toNumber (value, where);
+
+    if (beats <= 0.0)
+        throw Failure (where + " is " + juce::String (beats) + "; a length in beats must be more than 0");
+
+    return beats;
+}
+
+juce::String toText (const juce::var& value, const juce::String& where)
+{
+    if (! value.isString() || value.toString().isEmpty())
+        throw Failure (where + " must be text, in quotes");
+
+    return value.toString();
+}
+
+bool toBool (const juce::var& value, const juce::String& where)
+{
+    if (! value.isBool())
+        throw Failure (where + " must be true or false");
+
+    return static_cast<bool> (value);
+}
+
+const juce::Array<juce::var>& toList (const juce::var& value, const juce::String& where)
+{
+    if (const auto* list = value.getArray())
+        return *list;
+
+    throw Failure (where + " must be a list, written [ ... ]");
+}
+
+const juce::NamedValueSet& toSettings (const juce::var& value, const juce::String& where)
+{
+    if (const auto* object = value.getDynamicObject())
+        return object->getProperties();
+
+    throw Failure (where + " must be an object, written { ... }");
+}
+
+ParamValue toParamValue (const juce::var& value, const juce::String& where)
+{
+    if (value.isString())
+        return { {}, toText (value, where) };
+
+    if (value.isInt() || value.isInt64() || value.isDouble())
+    {
+        const auto number = toNumber (value, where);
+
+        if (number < 0.0 || number > 1.0)
+            throw Failure (where + " is " + juce::String (number)
+                           + ", but a number here is the normalised value, from 0 to 1. To give the value as the plugin"
+                             " displays it, write it as text: \"" + juce::String (number) + "\"");
+
+        return { static_cast<float> (number), {} };
+    }
+
+    throw Failure (where + " must be a number (the normalised value, 0 to 1) or text (the value as the plugin displays it)");
+}
+
+//==============================================================================
+/** Reads the settings of one JSON object and refuses any it was never asked
+    for, so a misspelt setting is an error and not a silently ignored one. */
+class Reader
+{
+public:
+    Reader (const juce::var& value, juce::String location)
+        : where (std::move (location)), object (value.getDynamicObject())
+    {
+        if (object == nullptr)
+            throw Failure (name() + " must be an object, written { ... }");
+    }
+
+    /** The setting's value, or nullptr when the scenario leaves it out. */
+    const juce::var* find (const char* key)
+    {
+        known.add (key);
+        return object->hasProperty (key) ? &object->getProperty (key) : nullptr;
+    }
+
+    const juce::var& require (const char* key)
+    {
+        if (const auto* value = find (key))
+            return *value;
+
+        throw Failure (name() + " needs \"" + key + "\"");
+    }
+
+    /** The full name of one of this object's settings, such as tracks[0].gain. */
+    juce::String path (const char* key) const
+    {
+        return where.isEmpty() ? juce::String (key) : where + "." + key;
+    }
+
+    /** Call after reading everything: throws if the object holds anything else. */
+    void finish() const
+    {
+        for (const auto& property : object->getProperties())
+            if (! known.contains (property.name.toString()))
+                throw Failure (name() + " has a setting dawbox doesn't know: \"" + property.name.toString()
+                               + "\". It knows: " + known.joinIntoString (", "));
+    }
+
+private:
+    juce::String name() const { return where.isEmpty() ? juce::String ("The scenario") : where; }
+
+    juce::String where;
+    juce::DynamicObject* object;
+    juce::StringArray known;
+};
+
+juce::String indexed (const juce::String& list, int index)
+{
+    return list + "[" + juce::String (index) + "]";
+}
+
+//==============================================================================
+AutomationLane toAutomationLane (const juce::String& param, const juce::var& value, const juce::String& where)
+{
+    AutomationLane lane;
+    lane.param = param;
+
+    const auto& points = toList (value, where);
+
+    if (points.isEmpty())
+        throw Failure (where + " needs at least one point, written [beat, value]");
+
+    for (int i = 0; i < points.size(); ++i)
+    {
+        const auto pointWhere = indexed (where, i);
+        const auto& pair = toList (points.getReference (i), pointWhere);
+
+        if (pair.size() != 2)
+            throw Failure (pointWhere + " must be a pair, written [beat, value]");
+
+        lane.points.push_back ({ toPosition (pair.getReference (0), pointWhere + " (the beat)"),
+                                 toParamValue (pair.getReference (1), pointWhere + " (the value)") });
+    }
+
+    // Stable, so two points on the same beat keep the order they were written
+    // in: that is how a sudden jump is drawn.
+    std::stable_sort (lane.points.begin(), lane.points.end(),
+                      [] (const AutomationPoint& a, const AutomationPoint& b) { return a.beat < b.beat; });
+
+    return lane;
+}
+
+PluginSlot toPluginSlot (const juce::var& value, const juce::String& where, const juce::File& base)
+{
+    Reader reader (value, where);
+    PluginSlot slot;
+
+    slot.path = base.getChildFile (toText (reader.require ("path"), reader.path ("path")));
+
+    if (const auto* state = reader.find ("state"))
+        slot.state = base.getChildFile (toText (*state, reader.path ("state")));
+
+    if (const auto* params = reader.find ("params"))
+        for (const auto& param : toSettings (*params, reader.path ("params")))
+            slot.params.emplace_back (param.name.toString(),
+                                      toParamValue (param.value, reader.path ("params") + "." + param.name.toString()));
+
+    if (const auto* automation = reader.find ("automation"))
+        for (const auto& lane : toSettings (*automation, reader.path ("automation")))
+            slot.automation.push_back (toAutomationLane (lane.name.toString(), lane.value,
+                                                         reader.path ("automation") + "." + lane.name.toString()));
+
+    reader.finish();
+    return slot;
+}
+
+std::vector<PluginSlot> toPluginSlots (Reader& reader, const juce::File& base)
+{
+    std::vector<PluginSlot> slots;
+
+    if (const auto* plugins = reader.find ("plugins"))
+    {
+        const auto& list = toList (*plugins, reader.path ("plugins"));
+
+        for (int i = 0; i < list.size(); ++i)
+            slots.push_back (toPluginSlot (list.getReference (i), indexed (reader.path ("plugins"), i), base));
+    }
+
+    return slots;
+}
+
+Clip toClip (const juce::var& value, const juce::String& where, const juce::File& base)
+{
+    Reader reader (value, where);
+    Clip clip;
+
+    clip.file = base.getChildFile (toText (reader.require ("file"), reader.path ("file")));
+
+    if (const auto* at = reader.find ("at"))
+        clip.at = toPosition (*at, reader.path ("at"));
+
+    if (const auto* length = reader.find ("length"))
+        clip.length = toLength (*length, reader.path ("length"));
+
+    if (const auto* loop = reader.find ("loop"))
+        clip.loop = toBool (*loop, reader.path ("loop"));
+
+    reader.finish();
+    return clip;
+}
+
+Track toTrack (const juce::var& value, const juce::String& where, const juce::File& base, int number)
+{
+    Reader reader (value, where);
+    Track track;
+
+    track.name = "Track " + juce::String (number);
+
+    if (const auto* name = reader.find ("name"))
+        track.name = toText (*name, reader.path ("name"));
+
+    if (const auto* gain = reader.find ("gain"))
+        track.gainDb = toNumber (*gain, reader.path ("gain"));
+
+    if (const auto* pan = reader.find ("pan"))
+        track.pan = toNumberWithin (*pan, -1.0, 1.0, reader.path ("pan"));
+
+    if (const auto* clips = reader.find ("clips"))
+    {
+        const auto& list = toList (*clips, reader.path ("clips"));
+
+        for (int i = 0; i < list.size(); ++i)
+            track.clips.push_back (toClip (list.getReference (i), indexed (reader.path ("clips"), i), base));
+    }
+
+    track.plugins = toPluginSlots (reader, base);
+
+    reader.finish();
+    return track;
+}
+
+Track toMaster (const juce::var& value, const juce::File& base)
+{
+    Reader reader (value, "master");
+    Track master;
+
+    master.name = "Master";
+
+    if (const auto* gain = reader.find ("gain"))
+        master.gainDb = toNumber (*gain, reader.path ("gain"));
+
+    master.plugins = toPluginSlots (reader, base);
+
+    reader.finish();
+    return master;
+}
+
+} // namespace
+
+//==============================================================================
+Scenario Scenario::load (const juce::File& file)
+{
+    if (! file.existsAsFile())
+        throw Failure ("No scenario at: " + file.getFullPathName());
+
+    return parse (file.loadFileAsString(), file.getParentDirectory());
+}
+
+Scenario Scenario::parse (const juce::String& json, const juce::File& baseDirectory)
+{
+    juce::var parsed;
+
+    if (const auto result = juce::JSON::parse (json, parsed); result.failed())
+        throw Failure ("The scenario isn't valid JSON: " + result.getErrorMessage());
+
+    Reader reader (parsed, {});
+    Scenario scenario;
+
+    scenario.master.name = "Master";
+
+    if (const auto* sampleRate = reader.find ("sampleRate"))
+        scenario.sampleRate = toNumberWithin (*sampleRate, 8000.0, 384000.0, "sampleRate");
+
+    if (const auto* blockSize = reader.find ("blockSize"))
+        scenario.blockSize = toWholeNumberWithin (*blockSize, 1, 8192, "blockSize");
+
+    if (const auto* tempo = reader.find ("tempo"))
+        scenario.tempo = toNumberWithin (*tempo, 20.0, 999.0, "tempo");
+
+    if (const auto* signature = reader.find ("timeSignature"))
+    {
+        const auto& pair = toList (*signature, "timeSignature");
+
+        if (pair.size() != 2)
+            throw Failure ("timeSignature must be a pair, written [4, 4]");
+
+        scenario.numerator = toWholeNumberWithin (pair.getReference (0), 1, 64, "timeSignature (the first number)");
+        scenario.denominator = toWholeNumberWithin (pair.getReference (1), 1, 64, "timeSignature (the second number)");
+
+        if (! juce::isPowerOfTwo (scenario.denominator))
+            throw Failure ("timeSignature (the second number) must be 1, 2, 4, 8, 16, 32 or 64");
+    }
+
+    if (const auto* loop = reader.find ("loop"))
+    {
+        const auto& pair = toList (*loop, "loop");
+
+        if (pair.size() != 2)
+            throw Failure ("loop must be a pair of beats, written [start, end]");
+
+        const auto start = toPosition (pair.getReference (0), "loop (the start)");
+        const auto end = toPosition (pair.getReference (1), "loop (the end)");
+
+        if (end <= start)
+            throw Failure ("loop ends at beat " + juce::String (end) + ", which is not after its start at beat " + juce::String (start));
+
+        scenario.loop = std::pair { start, end };
+    }
+
+    if (const auto* render = reader.find ("render"))
+    {
+        Reader renderReader (*render, "render");
+
+        if (const auto* from = renderReader.find ("from"))
+            scenario.renderFrom = toPosition (*from, "render.from");
+
+        if (const auto* beats = renderReader.find ("beats"))
+            scenario.renderBeats = toLength (*beats, "render.beats");
+
+        if (const auto* tail = renderReader.find ("tail"))
+            scenario.tailSeconds = toNumberWithin (*tail, 0.0, 600.0, "render.tail");
+
+        renderReader.finish();
+    }
+
+    if (const auto* tracks = reader.find ("tracks"))
+    {
+        const auto& list = toList (*tracks, "tracks");
+
+        for (int i = 0; i < list.size(); ++i)
+            scenario.tracks.push_back (toTrack (list.getReference (i), indexed ("tracks", i), baseDirectory, i + 1));
+    }
+
+    if (const auto* master = reader.find ("master"))
+        scenario.master = toMaster (*master, baseDirectory);
+
+    reader.finish();
+    return scenario;
+}
+
+//==============================================================================
+namespace
+{
+
+/** How a file is named in a scenario kept in `base`. */
+juce::String pathFor (const juce::File& file, const juce::File& base)
+{
+    if (file.isAChildOf (base))
+        return file.getRelativePathFrom (base);
+
+    const auto home = juce::File::getSpecialLocation (juce::File::userHomeDirectory);
+
+    if (file.isAChildOf (home))
+        return "~/" + file.getRelativePathFrom (home);
+
+    return file.getFullPathName();
+}
+
+juce::var toVar (const ParamValue& value)
+{
+    if (! value.normalised.has_value())
+        return value.text;
+
+    // To seven places: all a float holds, without the noise past it.
+    return std::round (static_cast<double> (*value.normalised) * 1.0e7) / 1.0e7;
+}
+
+juce::var pair (const juce::var& first, const juce::var& second)
+{
+    return juce::Array<juce::var> { first, second };
+}
+
+juce::var toVar (const std::vector<PluginSlot>& slots, const juce::File& base)
+{
+    juce::Array<juce::var> list;
+
+    for (const auto& slot : slots)
+    {
+        auto* object = new juce::DynamicObject();
+        object->setProperty ("path", pathFor (slot.path, base));
+
+        if (slot.state != juce::File())
+            object->setProperty ("state", pathFor (slot.state, base));
+
+        if (! slot.params.empty())
+        {
+            auto* params = new juce::DynamicObject();
+
+            for (const auto& [name, value] : slot.params)
+                params->setProperty (name, toVar (value));
+
+            object->setProperty ("params", params);
+        }
+
+        if (! slot.automation.empty())
+        {
+            auto* automation = new juce::DynamicObject();
+
+            for (const auto& lane : slot.automation)
+            {
+                juce::Array<juce::var> points;
+
+                for (const auto& point : lane.points)
+                    points.add (pair (point.beat, toVar (point.value)));
+
+                automation->setProperty (lane.param, points);
+            }
+
+            object->setProperty ("automation", automation);
+        }
+
+        list.add (object);
+    }
+
+    return list;
+}
+
+} // namespace
+
+juce::String Scenario::toJson (const juce::File& baseDirectory) const
+{
+    const Scenario defaults;
+    auto* root = new juce::DynamicObject();
+    const juce::var scenario (root);
+
+    if (! juce::exactlyEqual (sampleRate, defaults.sampleRate))
+        root->setProperty ("sampleRate", sampleRate);
+
+    if (blockSize != defaults.blockSize)
+        root->setProperty ("blockSize", blockSize);
+
+    root->setProperty ("tempo", tempo);
+
+    if (numerator != defaults.numerator || denominator != defaults.denominator)
+        root->setProperty ("timeSignature", pair (numerator, denominator));
+
+    if (loop.has_value())
+        root->setProperty ("loop", pair (loop->first, loop->second));
+
+    if (! juce::exactlyEqual (renderFrom, 0.0) || renderBeats.has_value() || ! juce::exactlyEqual (tailSeconds, 0.0))
+    {
+        auto* render = new juce::DynamicObject();
+
+        if (! juce::exactlyEqual (renderFrom, 0.0))
+            render->setProperty ("from", renderFrom);
+
+        if (renderBeats.has_value())
+            render->setProperty ("beats", *renderBeats);
+
+        if (! juce::exactlyEqual (tailSeconds, 0.0))
+            render->setProperty ("tail", tailSeconds);
+
+        root->setProperty ("render", render);
+    }
+
+    juce::Array<juce::var> trackList;
+
+    for (const auto& track : tracks)
+    {
+        auto* object = new juce::DynamicObject();
+        object->setProperty ("name", track.name);
+
+        if (! juce::exactlyEqual (track.gainDb, 0.0))
+            object->setProperty ("gain", track.gainDb);
+
+        if (! juce::exactlyEqual (track.pan, 0.0))
+            object->setProperty ("pan", track.pan);
+
+        juce::Array<juce::var> clipList;
+
+        for (const auto& clip : track.clips)
+        {
+            auto* clipObject = new juce::DynamicObject();
+            clipObject->setProperty ("file", pathFor (clip.file, baseDirectory));
+
+            if (! juce::exactlyEqual (clip.at, 0.0))
+                clipObject->setProperty ("at", clip.at);
+
+            if (clip.length.has_value())
+                clipObject->setProperty ("length", *clip.length);
+
+            if (clip.loop)
+                clipObject->setProperty ("loop", true);
+
+            clipList.add (clipObject);
+        }
+
+        if (! clipList.isEmpty())
+            object->setProperty ("clips", clipList);
+
+        if (! track.plugins.empty())
+            object->setProperty ("plugins", toVar (track.plugins, baseDirectory));
+
+        trackList.add (object);
+    }
+
+    root->setProperty ("tracks", trackList);
+
+    if (! juce::exactlyEqual (master.gainDb, 0.0) || ! master.plugins.empty())
+    {
+        auto* object = new juce::DynamicObject();
+
+        if (! juce::exactlyEqual (master.gainDb, 0.0))
+            object->setProperty ("gain", master.gainDb);
+
+        if (! master.plugins.empty())
+            object->setProperty ("plugins", toVar (master.plugins, baseDirectory));
+
+        root->setProperty ("master", object);
+    }
+
+    return juce::JSON::toString (scenario, juce::JSON::FormatOptions{}.withMaxDecimalPlaces (9)) + "\n";
+}
+
+} // namespace dawbox

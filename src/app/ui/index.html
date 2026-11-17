@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>dawbox</title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <header id="bar">
+      <div class="group">
+        <button id="play" class="round" title="Play or stop (Space)"></button>
+        <button id="rewind" class="round" title="Back to the start">&#x23EE;&#xFE0E;</button>
+        <div id="position" title="Bar and beat">1.1</div>
+      </div>
+
+      <div class="group">
+        <label class="check"><input type="checkbox" id="loopOn"> Loop</label>
+        <label>from bar <input type="number" id="loopFrom" min="1" step="1"></label>
+        <label>for <input type="number" id="loopBars" min="0.25" step="0.25"> bars</label>
+      </div>
+
+      <div class="group">
+        <label>Tempo <input type="number" id="tempo" min="20" max="999" step="0.1"></label>
+      </div>
+
+      <div class="spacer"></div>
+
+      <div class="group">
+        <span id="name"></span>
+        <button id="open">Open&hellip;</button>
+        <button id="reload" title="Read the file again, as it is on disk now">Reload</button>
+        <button id="save" title="Save (Cmd-S)">Save</button>
+        <button id="saveAs">Save As&hellip;</button>
+      </div>
+    </header>
+
+    <main id="session">
+      <!-- One block as tall as all the rows, so what is drawn over them (the
+           loop, the playhead) reaches the last row however far that is. -->
+      <div id="content">
+      <div class="row" id="ruler-row">
+        <div class="strip"></div>
+        <div class="lane" id="ruler" title="Click to move the playhead"></div>
+      </div>
+
+      <div id="tracks"></div>
+
+      <div class="row" id="add-row">
+        <div class="strip"><button id="addAudio">+ Add audio</button></div>
+        <div class="lane" id="empty-hint"></div>
+      </div>
+
+      <!-- Drawn over the lanes: the loop's stretch and the playhead. -->
+      <div id="overlay">
+        <div id="loop-shade"></div>
+        <div id="playhead"></div>
+      </div>
+      </div>
+    </main>
+
+    <footer class="row" id="master"></footer>
+
+    <div id="status"></div>
+    <div id="menu" hidden></div>
+
+    <script src="mock.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

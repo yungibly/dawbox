@@ -1,0 +1,135 @@
+// A stand-in for dawbox itself, used when this page is opened in a browser.
+//
+// It reports the same state and takes the same commands as the Controller, so
+// the page can be worked on with nothing built and no audio running. Inside
+// dawbox this file does nothing.
+//
+// When the Controller's state or commands change, change this to match, or
+// the browser preview drifts from the real window.
+
+'use strict';
+
+if (typeof window.__JUCE__ === 'undefined') {
+  const listeners = new Map();
+  const emit = (event, payload) => (listeners.get(event) ?? []).forEach((listener) => listener(payload));
+
+  const plugin = (name, label = '') => ({
+    name,
+    label,
+    version: '0.1.0',
+    latency: 0,
+    path: `/Users/me/Library/Application Support/dawbox/Plugins/${label ? `${label}/` : ''}${name}.vst3`,
+  });
+
+  const clip = (name, at, length, loop = false) => ({ name, at, length, loop });
+
+  const state = {
+    file: '/Users/me/scenarios/four-bars.json',
+    name: 'four-bars',
+    unsaved: false,
+    sampleRate: 48000,
+    tempo: 120,
+    timeSignature: [4, 4],
+    beatsPerBar: 4,
+    length: 16,
+    loop: { on: true, start: 0, end: 16 },
+    tracks: [
+      { name: 'Keys', gain: -3, pan: 0, clips: [clip('keys.wav', 0, 16)], plugins: [plugin('REM')] },
+      { name: 'Drums', gain: 0, pan: 0.2, clips: [clip('drums.wav', 0, null, true)], plugins: [] },
+      { name: 'Fill', gain: -6, pan: -0.4, clips: [clip('fill.wav', 12, 4)], plugins: [plugin('REM', 'softer-reverb'), plugin('Starter')] },
+    ],
+    master: { gain: 0, plugins: [] },
+    pluginFolder: '/Users/me/Library/Application Support/dawbox/Plugins',
+    available: [plugin('REM'), plugin('REM', 'softer-reverb'), plugin('Starter')],
+    warnings: [],
+  };
+
+  let playing = false;
+  let beat = 0;
+  let added = 0;
+
+  const trackFor = (command) => (command.track === 'master' ? state.master : state.tracks[command.track]);
+
+  const commands = {
+    play: () => (playing = true),
+    toggle: () => (playing = !playing),
+    stop: () => (playing ? (playing = false) : (beat = state.loop.on ? state.loop.start : 0)),
+    locate: (command) => (beat = command.beat),
+    setTempo: (command) => (state.tempo = command.tempo),
+    setGain: (command) => (trackFor(command).gain = command.gain),
+    setPan: (command) => (trackFor(command).pan = command.pan),
+    renameTrack: (command) => (trackFor(command).name = command.name),
+    removeTrack: (command) => state.tracks.splice(command.track, 1),
+    removePlugin: (command) => trackFor(command).plugins.splice(command.slot, 1),
+    save: () => (state.unsaved = false),
+    reload: () => (state.unsaved = false),
+
+    setLoop(command) {
+      if (command.on !== undefined) state.loop.on = command.on;
+
+      if (command.start !== undefined) {
+        if (command.end <= command.start) throw new Error(`The loop ends at beat ${command.end}, which is not after its start at beat ${command.start}`);
+        state.loop = { on: true, start: command.start, end: command.end };
+      }
+
+      state.length = Math.max(16, Math.ceil(state.loop.end / 4) * 4);
+    },
+
+    addPlugin(command) {
+      const chosen = state.available.find((available) => available.path === command.path);
+      trackFor(command).plugins.push({ ...chosen });
+    },
+
+    // What the app would do after its dialogs.
+    chooseAudio: () => state.tracks.push({ name: `loop ${++added}`, gain: 0, pan: 0, clips: [clip(`loop ${added}.wav`, 0, 8)], plugins: [] }),
+    choosePlugin: (command) => trackFor(command).plugins.push(plugin('Chosen')),
+    chooseSaveAs: () => (state.unsaved = false),
+    chooseOpen: () => {},
+    openEditor: () => {},
+    showPluginFolder: () => {},
+  };
+
+  const quiet = new Set(['play', 'stop', 'toggle', 'locate', 'save', 'reload', 'chooseSaveAs', 'chooseOpen', 'openEditor', 'showPluginFolder']);
+
+  function run(command) {
+    try {
+      if (!commands[command.do]) throw new Error(`dawbox has no command called "${command.do}"`);
+
+      commands[command.do](command);
+      if (!quiet.has(command.do)) state.unsaved = true;
+    } catch (error) {
+      emit('problem', error.message);
+    }
+
+    emit('state', JSON.parse(JSON.stringify(state)));
+  }
+
+  window.dawboxMock = {
+    addEventListener(event, listener) {
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+    },
+
+    emitEvent(event, payload) {
+      if (event === 'command') run(payload);
+      if (event === 'ready') emit('state', JSON.parse(JSON.stringify(state)));
+      if (event === 'log') console.log(payload);
+    },
+  };
+
+  // The transport and the meters, thirty times a second like the real thing.
+  setInterval(() => {
+    if (playing) {
+      beat += (state.tempo / 60) * (1 / 30);
+      if (state.loop.on && beat >= state.loop.end) beat = state.loop.start + (beat - state.loop.end);
+    }
+
+    const level = (track) => (playing ? 10 ** (track.gain / 20) * (0.25 + 0.25 * Math.abs(Math.sin(beat * Math.PI))) : 0);
+
+    emit('meters', {
+      playing,
+      beat,
+      peaks: state.tracks.map(level),
+      master: playing ? 10 ** (state.master.gain / 20) * 0.5 : 0,
+    });
+  }, 33);
+}

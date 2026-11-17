@@ -13,6 +13,8 @@
 //   DAWBOX_SELFTEST=1                                  no audio device; reports what the page drew, then quits
 //   DAWBOX_SELFTEST=audio                              the same, but opens the audio output too (silently) and reports on it
 //   DAWBOX_SELFTEST=editor                             the same as 1, but also opens the first plugin's editor window
+//   DAWBOX_SELFTEST=reload                             the same as editor, then gives that plugin's file a new date, as a
+//                                                      rebuild would, and reports whether dawbox switched to it
 
 #include <engine/Controller.h>
 #include <engine/PluginFolder.h>
@@ -211,6 +213,14 @@ public:
         startTimerHz (30);
     }
 
+    /** macOS calls this when a scenario is opened with dawbox (`open -a`, or a
+        file dropped on its icon), whether dawbox was already running or not. */
+    void anotherInstanceStarted (const juce::String& files) override
+    {
+        if (const auto paths = juce::StringArray::fromTokens (files, true); ! paths.isEmpty())
+            run (command ("open", { { "path", paths[0].unquoted() } }));
+    }
+
     void shutdown() override
     {
         stopTimer();
@@ -297,6 +307,7 @@ private:
             open[key] = pluginWindow->getPosition();
 
         run (command ("reloadPlugins"));
+        ++reloads;
 
         for (const auto& [key, position] : open)
         {
@@ -338,13 +349,37 @@ private:
         pageReady = true;
         sendState();
 
-        if (selfTest)
-        {
-            if (environment ("DAWBOX_SELFTEST") == "editor")
-                attempt ([this] { showEditor (0, 0); });
+        if (! selfTest)
+            return;
 
-            juce::Timer::callAfterDelay (environment ("DAWBOX_SELFTEST") == "editor" ? 2500 : 600, [this] { reportWhatThePageDrew(); });
-        }
+        const auto mode = environment ("DAWBOX_SELFTEST");
+
+        if (mode == "editor" || mode == "reload")
+            attempt ([this] { showEditor (0, 0); });
+
+        if (mode == "reload")
+            juce::Timer::callAfterDelay (1500, [this] { pretendFirstPluginWasRebuilt(); });
+
+        juce::Timer::callAfterDelay (mode == "reload" ? 5000 : mode == "editor" ? 2500 : 600, [this] { reportWhatThePageDrew(); });
+    }
+
+    /** For DAWBOX_SELFTEST=reload. A rebuild shows up as a plugin file with a
+        new date, so this gives the first plugin's file one, having moved its
+        editor somewhere it can later be checked to have come back to. */
+    void pretendFirstPluginWasRebuilt()
+    {
+        const auto editor = pluginWindows.find ({ 0, 0 });
+
+        if (editor == pluginWindows.end())
+            return;
+
+        editor->second->setTopLeftPosition (140, 160);
+        editorWasAt = editor->second->getPosition();
+
+        const juce::File bundle (controller.getState()["tracks"][0]["plugins"][0]["path"].toString());
+
+        for (const auto& binary : bundle.getChildFile ("Contents/MacOS").findChildFiles (juce::File::findFiles, false))
+            binary.setLastModificationTime (juce::Time::getCurrentTime());
     }
 
     /** Runs something that may fail, and tells the page if it did. */
@@ -370,7 +405,7 @@ private:
 
         // Opening another session, or reloading this one, throws away what
         // hasn't been saved: ask first.
-        if ((what == "chooseOpen" || what == "reload") && controller.hasUnsavedChanges() && ! mayDiscardChanges && ! selfTest)
+        if ((what == "chooseOpen" || what == "open" || what == "reload") && controller.hasUnsavedChanges() && ! mayDiscardChanges && ! selfTest)
         {
             question = juce::NativeMessageBox::showScopedAsync (
                 juce::MessageBoxOptions()
@@ -394,7 +429,7 @@ private:
             if (what == "chooseOpen")
                 choose ("Open a scenario", "*.json", false, [this] (const juce::File& chosen)
                 {
-                    run (command ("open", { { "path", chosen.getFullPathName() } }));
+                    run (command ("open", { { "path", chosen.getFullPathName() } }), true);  // already asked
                 });
             else if (what == "chooseSaveAs" || (what == "save" && controller.getFile() == juce::File()))
                 saveThen ([] {});
@@ -502,6 +537,17 @@ private:
             std::cout << "[selftest] editor: " << pluginWindow->getName() << ", " << pluginWindow->getContentComponent()->getWidth()
                       << " by " << pluginWindow->getContentComponent()->getHeight() << std::endl;
 
+        if (environment ("DAWBOX_SELFTEST") == "reload")
+        {
+            const auto editor = pluginWindows.find ({ 0, 0 });
+            const auto cameBack = editor != pluginWindows.end() && editor->second->getPosition() == editorWasAt;
+
+            std::cout << "[selftest] reload: switched to the new build " << reloads << " time(s), expected 1; the editor "
+                      << (cameBack ? "came back where it was" : "did not come back where it was") << std::endl;
+
+            selfTestFailed = reloads != 1 || ! cameBack;
+        }
+
         if (problem.isNotEmpty())
             std::cout << "[selftest] problem: " << problem << std::endl;
 
@@ -510,7 +556,7 @@ private:
             if (const auto* answer = result.getResult())
             {
                 std::cout << "[selftest] " << answer->toString() << std::endl;
-                setApplicationReturnValue (0);
+                setApplicationReturnValue (selfTestFailed ? 1 : 0);
             }
             else
             {
@@ -539,8 +585,12 @@ private:
 
     juce::String problem;  // something that went wrong, waiting to be shown
     int ticks = 0;
+    int reloads = 0;  // how many times a rebuilt plugin has been switched to
     bool pageReady = false;
+
     bool selfTest = false;
+    bool selfTestFailed = false;
+    juce::Point<int> editorWasAt;
 };
 
 } // namespace

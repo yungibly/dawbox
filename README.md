@@ -33,15 +33,19 @@ Run these from the repo root.
 | --- | --- |
 | `cmake --preset release` | Sets up the build. Once, and again after adding files. |
 | `cmake --build --preset release` | Builds the tool, the window, the probe plugin and the tests. |
+| `cmake --build --preset release --target install-app` | Puts the window in `/Applications` as dawbox, replacing the copy there. A dawbox that is open carries on as it was until it is quit and reopened. |
 | `ctest --preset release` | Runs the tests. Takes a couple of seconds. |
 | `build/release/dawbox render <scenario.json> <out.wav>` | Plays a scenario and writes what comes out of the master. |
 | `build/release/dawbox params <plugin.vst3>` | Lists a plugin's parameters. |
 | `build/release/dawbox plugins` | Lists what is in dawbox's own plugin folder, and where the folder is. |
 | `build/release/dawbox install <plugin.vst3> [--as <label>]` | Copies a build into that folder, for the window to offer. |
-| `open build/release/dawbox_app_artefacts/Release/dawbox.app` | Opens the window. |
+| `open -a /Applications/dawbox.app [scenario.json]` | Opens the window, on that scenario if one is given. A dawbox that is already open switches to it. |
 
 `dev` in place of `release` gives a debug build with JUCE's assertions on: the
 one to use while changing dawbox itself.
+
+The app as built is at `build/<preset>/app.noindex/dawbox.app`. The folder's
+name keeps Spotlight from listing the build copies beside the installed one.
 
 The tool's commands print a JSON report on standard output. Anything wrong is
 explained on standard error, naming the setting or file at fault, and the exit
@@ -49,7 +53,8 @@ code is 1.
 
 ## The window
 
-Open it, add a loop with **+ Add audio**, and press Space.
+Open dawbox from Applications, the Dock or Spotlight, add a loop with
+**+ Add audio**, and press Space.
 
 - **Transport**: play and stop (Space), back to the start, the loop on or off
   and where it runs, the tempo. Click the ruler to move the playhead.
@@ -64,6 +69,10 @@ Open it, add a loop with **+ Add audio**, and press Space.
   scenario sets up to where they now stand.
 - **Reload** reads the open file again as it is on disk, for when something
   else (an agent, say) has edited it.
+- **A scenario can be handed to it from outside**:
+  `open -a /Applications/dawbox.app <scenario.json>` opens it in the window,
+  whether dawbox is running or not. Like Open, it asks first if that would
+  lose unsaved changes.
 
 The first audio added to an empty session sets the loop to its own length.
 Clips are not stretched, so set the tempo to the loop's.
@@ -264,6 +273,8 @@ src/engine/       everything that plays a scenario, shared by the tool, the
   AudioFile       reading audio for a session, writing WAV
 src/cli/          the dawbox command
 src/app/          the window: audio output, dialogs, plugin editor windows
+  icon/           the app's icon: the artwork (art.png), and make.swift, which
+                  puts it on its background to make icon.png
   ui/             the page the window shows: plain HTML, CSS and JavaScript,
                   with a stand-in (mock.js) for previewing it in a browser
 tests/            EngineTests.cpp, and probe/: a plugin that reports what its

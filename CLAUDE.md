@@ -48,11 +48,26 @@ owns the engine, the architecture and correctness.
 - Anything in `src/app/` or `src/engine/Controller.cpp` changed: check the real
   window with its self-test, which opens it for a moment, prints what the page
   drew, and quits:
-  `DAWBOX_SELFTEST=1 build/dev/dawbox_app_artefacts/Debug/dawbox.app/Contents/MacOS/dawbox <scenario.json>`.
+  `DAWBOX_SELFTEST=1 build/dev/app.noindex/dawbox.app/Contents/MacOS/dawbox <scenario.json>`.
   `DAWBOX_SELFTEST=audio` also opens the audio output, silently, and reports
   on it. `DAWBOX_SELFTEST=editor` also opens the first plugin's editor.
+  `DAWBOX_SELFTEST=reload` opens that editor, then gives the plugin's file a
+  new date, as a rebuild would, and reports whether dawbox switched to it and
+  put the editor back. Run that one on a scratch copy of a plugin in `out/`.
 - Never start playback in the real window from an agent session unless the
   user asks: it comes out of their speakers. The self-tests never play.
+
+## The user's copy
+
+The user opens dawbox from `/Applications`. That copy changes only when
+`cmake --build --preset release --target install-app` is run.
+
+- When a change they should have is finished and verified, run it, and tell
+  them to quit and reopen dawbox to get it.
+- To give them a session to listen to, write the scenario and offer them the
+  command `open -a /Applications/dawbox.app <scenario.json>`. Offer it instead
+  of running it, unless they ask: it brings a window up over whatever they are
+  doing. Nothing plays until they press Space.
 
 ## Code
 

@@ -25,8 +25,8 @@ add_subdirectory(external/JUCE EXCLUDE_FROM_ALL)
 
 #===============================================================================
 # The engine: everything that plays a scenario. A static library so the command
-# line tool, the tests and (later) the window all run exactly the same code, and
-# JUCE is compiled once for all of them.
+# line tool and the tests run exactly the same code, and JUCE is compiled once
+# for both.
 #===============================================================================
 set(DAWBOX_ENGINE_SOURCES
     src/engine/AudioFile.cpp
@@ -88,8 +88,15 @@ juce_add_gui_app(dawbox_app
     PRODUCT_NAME "dawbox"
     COMPANY_NAME "dawbox"
     BUNDLE_ID "dev.dawbox.app"
+    ICON_BIG "src/app/icon/icon.png"
     NEEDS_WEB_BROWSER TRUE
     NEEDS_CURL FALSE)
+
+# The built app goes in a folder Spotlight skips (any folder whose name ends in
+# .noindex), so searching for dawbox finds the installed app and not the build
+# copies as well.
+set_target_properties(dawbox_app PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app.noindex")
 
 # The page is three small files, embedded as they are: no bundler, no build step.
 juce_add_binary_data(dawbox_ui
@@ -122,6 +129,31 @@ target_link_libraries(dawbox_app
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
+
+# `cmake --build --preset release --target install-app` puts the app in
+# /Applications, where the user opens it from like any other. The copy is made
+# beside the old one and swapped in, so a dawbox that is running carries on as
+# it was until it is next opened. Release only: the debug build is not one to
+# listen with.
+#
+# The build signs only the program inside the app. The installed copy is
+# signed again as a whole app (still for this Mac only), which is what macOS
+# expects of something in /Applications.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(DAWBOX_INSTALLED_APP "/Applications/dawbox.app")
+    set(DAWBOX_INSTALLING_APP "/Applications/.dawbox-installing.app")
+
+    add_custom_target(install-app
+        COMMAND "${CMAKE_COMMAND}" -E rm -rf "${DAWBOX_INSTALLING_APP}"
+        COMMAND ditto "$<TARGET_BUNDLE_DIR:dawbox_app>" "${DAWBOX_INSTALLING_APP}"
+        COMMAND codesign --force --sign - "${DAWBOX_INSTALLING_APP}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -rf "${DAWBOX_INSTALLED_APP}"
+        COMMAND "${CMAKE_COMMAND}" -E rename "${DAWBOX_INSTALLING_APP}" "${DAWBOX_INSTALLED_APP}"
+        COMMENT "Putting dawbox.app in /Applications"
+        VERBATIM)
+
+    add_dependencies(install-app dawbox_app)
+endif()
 
 #===============================================================================
 # Tests

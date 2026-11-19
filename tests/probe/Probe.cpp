@@ -9,8 +9,10 @@
 // The Delay parameter holds everything back by that many samples and reports
 // it as latency, which a host is expected to compensate for.
 //
-// It is built twice (PROBE_BUILD 1 and 2) with the same name and plugin ID, to
-// test that two builds of one plugin can be loaded side by side.
+// It is built three times (PROBE_BUILD 1, 2 and 3) with the same name and
+// plugin ID, to test that builds of one plugin can be loaded side by side.
+// They differ in their sidechain input, which Report can also choose to play
+// back: build 1 has a stereo one, build 2 has none, build 3 a mono one.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
@@ -25,12 +27,28 @@ class Probe final : public juce::AudioProcessor
 {
 public:
     // The order here is the order of the Report parameter's choices.
-    enum Report { input, samples, beats, tempo, playing, looping, loopStart, loopEnd, blockSize, gainValue, barStart, build };
+    enum Report { input, samples, beats, tempo, playing, looping, loopStart, loopEnd, blockSize, gainValue, barStart, build,
+                  sidechainLeft, sidechainRight };
+
+    // The sidechain input this build has when a host switches it on.
+    static juce::AudioChannelSet sidechainLayout()
+    {
+        return PROBE_BUILD == 1 ? juce::AudioChannelSet::stereo()
+             : PROBE_BUILD == 3 ? juce::AudioChannelSet::mono()
+                                : juce::AudioChannelSet::disabled();
+    }
+
+    static BusesProperties buses()
+    {
+        const auto main = BusesProperties().withInput ("Input", juce::AudioChannelSet::stereo(), true)
+                                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true);
+
+        // Off until a host asks for it, as a sidechain usually is.
+        return sidechainLayout().isDisabled() ? main : main.withInput ("Sidechain", sidechainLayout(), false);
+    }
 
     Probe()
-        : AudioProcessor (BusesProperties()
-                              .withInput ("Input", juce::AudioChannelSet::stereo(), true)
-                              .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
+        : AudioProcessor (buses())
     {
         // A range with no steps, so the plugin takes exactly the value the host
         // sends (the shorter constructor would round it to the nearest 0.01).
@@ -41,7 +59,8 @@ public:
                           juce::ParameterID { "report", 1 },
                           "Report",
                           juce::StringArray { "input", "samples", "beats", "tempo", "playing", "looping", "loopStart",
-                                              "loopEnd", "blockSize", "gain", "barStart", "build" },
+                                              "loopEnd", "blockSize", "gain", "barStart", "build",
+                                              "sidechainLeft", "sidechainRight" },
                           input));
 
         addParameter (delay = new juce::AudioParameterInt (juce::ParameterID { "delay", 1 }, "Delay", 0, 4096, 0));
@@ -63,8 +82,13 @@ public:
 
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override
     {
-        return layouts.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
-            && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+        if (layouts.getMainInputChannelSet() != juce::AudioChannelSet::stereo()
+            || layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
+            return false;
+
+        // The sidechain is off, or exactly what this build takes.
+        const auto sidechain = layouts.getChannelSet (true, 1);
+        return sidechain.isDisabled() || sidechain == sidechainLayout();
     }
 
     void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
@@ -84,9 +108,21 @@ public:
         for (int n = 0; n < numSamples; ++n)
             left[n] *= level;
 
-        if (const auto chosen = report->getIndex(); chosen != input)
+        if (const auto chosen = report->getIndex(); chosen == sidechainLeft || chosen == sidechainRight)
+        {
+            // What arrived at the sidechain input, or silence if nothing is
+            // connected there. A mono sidechain has the one channel for both.
+            const auto sidechain = getBusCount (true) > 1 ? getBusBuffer (buffer, true, 1) : juce::AudioBuffer<float>();
+            const auto channel = juce::jmin (chosen == sidechainLeft ? 0 : 1, sidechain.getNumChannels() - 1);
+
+            for (int n = 0; n < numSamples; ++n)
+                right[n] = channel >= 0 ? sidechain.getSample (channel, n) : 0.0f;
+        }
+        else if (chosen != input)
+        {
             for (int n = 0; n < numSamples; ++n)
                 right[n] = static_cast<float> (valueOf (chosen, position, n, numSamples));
+        }
 
         const auto length = lines[0].size();
 

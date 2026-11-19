@@ -282,6 +282,24 @@ input[type="range"]:focus::-webkit-slider-thumb { background: var(--accent); }
 .plugin:hover { border-color: var(--accent); }
 .plugin small { color: var(--dim); margin-left: 4px; }
 
+/* On a plugin with a sidechain input: the track that feeds it. */
+.sidechain {
+  max-width: 120px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 0;
+  border-left: 1px solid #3a4a55;
+  border-radius: 0;
+  background: none;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidechain:hover, .sidechain:active { background: none; color: var(--text); }
+.sidechain.fed { color: var(--accent); }
+
 .add-plugin {
   padding: 2px 8px;
   color: var(--dim);

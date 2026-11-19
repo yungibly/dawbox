@@ -113,6 +113,22 @@ function pluginList(track, plugins) {
 
     if (plugin.label) chip.append(el('small', { textContent: plugin.label }));
 
+    // For a plugin with a sidechain input: the track that feeds it.
+    if (plugin.sidechainInput) {
+      const feed = el('button', {
+        className: plugin.sidechain ? 'sidechain fed' : 'sidechain',
+        textContent: `sc: ${plugin.sidechain || 'none'}`,
+        title: "Sidechain: the track that feeds this plugin's sidechain input",
+      });
+
+      feed.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openSidechainMenu(event.currentTarget, track, slot);
+      });
+
+      chip.append(feed);
+    }
+
     chip.append(remove);
     chip.addEventListener('click', () => send('openEditor', { track, slot }));
     list.append(chip);
@@ -351,38 +367,28 @@ function onNotice(notice) {
 }
 
 //==============================================================================
-// The list that opens from a plugin "+": what is in dawbox's own plugin folder.
+// The list that opens under a button: from a plugin "+", what is in dawbox's
+// own plugin folder; from a plugin's "sc", the tracks that can feed it.
 
 function closeMenu() {
   $('menu').hidden = true;
 }
 
-function openPluginMenu(button, track) {
+function menuItem(label, detail, whenChosen) {
+  const row = el('button', { textContent: label });
+  if (detail) row.append(el('small', { textContent: detail }));
+
+  row.addEventListener('click', () => {
+    closeMenu();
+    whenChosen();
+  });
+
+  return row;
+}
+
+function openMenu(button, rows) {
   const menu = $('menu');
-  const item = (label, detail, whenChosen) => {
-    const row = el('button', { textContent: label });
-    if (detail) row.append(el('small', { textContent: detail }));
-
-    row.addEventListener('click', () => {
-      closeMenu();
-      whenChosen();
-    });
-
-    return row;
-  };
-
-  menu.replaceChildren();
-
-  if (state.available.length === 0) menu.append(el('p', { textContent: "dawbox's plugin folder is empty." }));
-
-  for (const plugin of state.available)
-    menu.append(item(plugin.name, plugin.label, () => send('addPlugin', { track, path: plugin.path })));
-
-  menu.append(
-    el('hr'),
-    item('Choose a file…', '', () => send('choosePlugin', { track })),
-    item('Show the plugin folder', '', () => send('showPluginFolder')),
-  );
+  menu.replaceChildren(...rows);
 
   const place = button.getBoundingClientRect();
   menu.hidden = false;
@@ -390,8 +396,40 @@ function openPluginMenu(button, track) {
   menu.style.top = `${Math.min(place.bottom + 4, window.innerHeight - menu.offsetHeight - 8)}px`;
 }
 
+function openPluginMenu(button, track) {
+  const rows = [];
+
+  if (state.available.length === 0) rows.push(el('p', { textContent: "dawbox's plugin folder is empty." }));
+
+  for (const plugin of state.available)
+    rows.push(menuItem(plugin.name, plugin.label, () => send('addPlugin', { track, path: plugin.path })));
+
+  rows.push(
+    el('hr'),
+    menuItem('Choose a file…', '', () => send('choosePlugin', { track })),
+    menuItem('Show the plugin folder', '', () => send('showPluginFolder')),
+  );
+
+  openMenu(button, rows);
+}
+
+function openSidechainMenu(button, track, slot) {
+  const plugin = (track === 'master' ? state.master : state.tracks[track]).plugins[slot];
+  const rows = [el('p', { textContent: 'Sidechain from' })];
+
+  // Every track but the plugin's own. The Controller refuses a choice that
+  // would have tracks feeding each other in a circle, and says why.
+  state.tracks.forEach((other, index) => {
+    if (index !== track)
+      rows.push(menuItem(other.name, other.name === plugin.sidechain ? '✓' : '', () => send('setSidechain', { track, slot, from: index })));
+  });
+
+  rows.push(el('hr'), menuItem('Nothing', plugin.sidechain ? '' : '✓', () => send('setSidechain', { track, slot })));
+  openMenu(button, rows);
+}
+
 document.addEventListener('pointerdown', (event) => {
-  if (!event.target.closest('#menu, .add-plugin')) closeMenu();
+  if (!event.target.closest('#menu, .add-plugin, .sidechain')) closeMenu();
 });
 
 //==============================================================================
@@ -455,6 +493,7 @@ window.dawboxSelfTest = () => ({
   tracks: document.querySelectorAll('.track').length,
   clips: document.querySelectorAll('.clip').length,
   plugins: document.querySelectorAll('.plugin').length,
+  sidechains: [...document.querySelectorAll('.sidechain')].map((button) => button.textContent),
   available: state ? state.available.length : null,
   position: $('position').textContent,
   status: $('status').textContent,

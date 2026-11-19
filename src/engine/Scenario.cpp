@@ -226,6 +226,9 @@ PluginSlot toPluginSlot (const juce::var& value, const juce::String& where, cons
             slot.automation.push_back (toAutomationLane (lane.name.toString(), lane.value,
                                                          reader.path ("automation") + "." + lane.name.toString()));
 
+    if (const auto* sidechain = reader.find ("sidechain"))
+        slot.sidechain = toText (*sidechain, reader.path ("sidechain"));
+
     reader.finish();
     return slot;
 }
@@ -401,7 +404,139 @@ Scenario Scenario::parse (const juce::String& json, const juce::File& baseDirect
         scenario.master = toMaster (*master, baseDirectory);
 
     reader.finish();
+    scenario.playOrder();  // which checks every sidechain
     return scenario;
+}
+
+//==============================================================================
+std::optional<size_t> Scenario::trackNamed (const juce::String& name) const
+{
+    std::optional<size_t> found;
+
+    for (size_t i = 0; i < tracks.size(); ++i)
+    {
+        if (tracks[i].name != name)
+            continue;
+
+        if (found.has_value())
+            return std::nullopt;
+
+        found = i;
+    }
+
+    return found;
+}
+
+std::vector<size_t> Scenario::playOrder() const
+{
+    const auto settingName = [] (const juce::String& track, size_t slot)
+    {
+        return track + ".plugins[" + juce::String (static_cast<int> (slot)) + "].sidechain";
+    };
+
+    // The track a sidechain names, or a Failure saying what is wrong with the name.
+    const auto sourceOf = [this] (const PluginSlot& slot, const juce::String& setting)
+    {
+        if (const auto found = trackNamed (slot.sidechain))
+            return *found;
+
+        const auto sameName = std::count_if (tracks.begin(), tracks.end(), [&] (const Track& track) { return track.name == slot.sidechain; });
+
+        if (sameName > 1)
+            throw Failure (setting + " is \"" + slot.sidechain + "\", but " + juce::String (static_cast<int> (sameName))
+                           + " tracks are called that. Give them different names, so the sidechain can say which it means");
+
+        juce::StringArray names;
+
+        for (const auto& track : tracks)
+            names.add (track.name);
+
+        throw Failure (setting + " is \"" + slot.sidechain + "\", but no track is called that. "
+                       + (slot.sidechain.equalsIgnoreCase ("master") ? juce::String ("The master can't feed a sidechain: every track plays before it. ")
+                                                                    : juce::String())
+                       + (names.isEmpty() ? juce::String ("The scenario has no tracks")
+                                          : "The tracks are: " + names.joinIntoString (", ")));
+    };
+
+    // For each track, the tracks that feed it, and the first setting that names each.
+    struct Feed
+    {
+        size_t source;
+        juce::String setting;
+    };
+
+    std::vector<std::vector<Feed>> feeds (tracks.size());
+
+    for (size_t i = 0; i < tracks.size(); ++i)
+    {
+        for (size_t slot = 0; slot < tracks[i].plugins.size(); ++slot)
+        {
+            const auto& plugin = tracks[i].plugins[slot];
+
+            if (plugin.sidechain.isEmpty())
+                continue;
+
+            const auto setting = settingName ("tracks[" + juce::String (static_cast<int> (i)) + "]", slot);
+            const auto source = sourceOf (plugin, setting);
+
+            if (source == i)
+                throw Failure (setting + " is \"" + plugin.sidechain + "\", the track the plugin is on. A plugin can't be fed from its own track");
+
+            feeds[i].push_back ({ source, setting });
+        }
+    }
+
+    for (size_t slot = 0; slot < master.plugins.size(); ++slot)
+        if (master.plugins[slot].sidechain.isNotEmpty())
+            sourceOf (master.plugins[slot], settingName ("master", slot));
+
+    // Each time round, the first track not yet placed whose feeds all are.
+    std::vector<size_t> order;
+    std::vector<bool> placed (tracks.size(), false);
+
+    while (order.size() < tracks.size())
+    {
+        const auto before = order.size();
+
+        for (size_t i = 0; i < tracks.size() && order.size() == before; ++i)
+        {
+            if (placed[i] || std::any_of (feeds[i].begin(), feeds[i].end(), [&] (const Feed& feed) { return ! placed[feed.source]; }))
+                continue;
+
+            placed[i] = true;
+            order.push_back (i);
+        }
+
+        if (order.size() > before)
+            continue;
+
+        // Nothing could be placed: what is left feeds itself in a circle.
+        // Walk back along the feeds from a track until one comes up twice.
+        std::vector<size_t> walk;
+        juce::StringArray settings;
+        auto at = static_cast<size_t> (std::find (placed.begin(), placed.end(), false) - placed.begin());
+
+        while (std::find (walk.begin(), walk.end(), at) == walk.end())
+        {
+            const auto& feed = *std::find_if (feeds[at].begin(), feeds[at].end(), [&] (const Feed& f) { return ! placed[f.source]; });
+
+            walk.push_back (at);
+            settings.add (feed.setting);
+            at = feed.source;
+        }
+
+        // The loop starts where the walk first met the track it ended on.
+        const auto loopStart = std::find (walk.begin(), walk.end(), at);
+        juce::StringArray steps;
+
+        for (auto step = loopStart; step != walk.end(); ++step)
+            steps.add (tracks[*step].name + " is fed from " + tracks[std::next (step) != walk.end() ? *std::next (step) : at].name);
+
+        throw Failure (settings[static_cast<int> (loopStart - walk.begin())] + " makes a loop of tracks feeding each other: " + steps.joinIntoString (", and ")
+                       + ". A track has to play before the ones it feeds, so one of these sidechains has to go");
+    }
+
+    return order;
 }
 
 //==============================================================================
@@ -474,6 +609,9 @@ juce::var toVar (const std::vector<PluginSlot>& slots, const juce::File& base)
 
             object->setProperty ("automation", automation);
         }
+
+        if (slot.sidechain.isNotEmpty())
+            object->setProperty ("sidechain", slot.sidechain);
 
         list.add (object);
     }

@@ -42,8 +42,16 @@ add_executable(dawbox_tests EngineTests.cpp)
 target_link_libraries(dawbox_tests PRIVATE dawbox_engine)
 add_dependencies(dawbox_tests ProbeA_VST3 ProbeB_VST3)
 
-target_compile_definitions(dawbox_tests PRIVATE
-    DAWBOX_PROBE_A="$<TARGET_BUNDLE_DIR:ProbeA_VST3>"
-    DAWBOX_PROBE_B="$<TARGET_BUNDLE_DIR:ProbeB_VST3>")
+if(APPLE)
+    target_compile_definitions(dawbox_tests PRIVATE
+        DAWBOX_PROBE_A="$<TARGET_BUNDLE_DIR:ProbeA_VST3>"
+        DAWBOX_PROBE_B="$<TARGET_BUNDLE_DIR:ProbeB_VST3>")
+else()
+    # Off the Mac a .vst3 is a plain folder that CMake does not know as a
+    # bundle, so JUCE is asked where it put it.
+    target_compile_definitions(dawbox_tests PRIVATE
+        DAWBOX_PROBE_A="$<GENEX_EVAL:$<TARGET_PROPERTY:ProbeA_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>"
+        DAWBOX_PROBE_B="$<GENEX_EVAL:$<TARGET_PROPERTY:ProbeB_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>")
+endif()
 
 add_test(NAME engine COMMAND dawbox_tests)

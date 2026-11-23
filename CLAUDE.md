@@ -21,7 +21,9 @@ owns the engine, the architecture and correctness.
   a plugin testable in a way it wasn't; "a DAW has it" is not a reason.
 - **Apart from the user's music setup.** Never read from, write to or scan
   `~/Library/Audio/Plug-Ins` or `/Library/Audio/Plug-Ins` unless a scenario
-  names a file there. The only folder dawbox installs into is its own.
+  names a file there. The same goes for `~/.vst3`, `/usr/lib/vst3` and
+  `/usr/local/lib/vst3` on Linux. The only folder dawbox installs into is its
+  own.
 - **Repeatable.** The same scenario gives the same audio. Nothing in a render
   may depend on the clock, on thread timing or on what ran before.
 - **Loud about mistakes.** A scenario that is wrong fails with a message naming
@@ -54,13 +56,18 @@ owns the engine, the architecture and correctness.
   `DAWBOX_SELFTEST=reload` opens that editor, then gives the plugin's file a
   new date, as a rebuild would, and reports whether dawbox switched to it and
   put the editor back. Run that one on a scratch copy of a plugin in `out/`.
+  On Linux the program is `build/dev/app.noindex/dawbox`, and on a machine
+  with no screen it needs `xvfb-run -a` in front. Only `1` and `editor` have
+  been run there; `reload` looks for the Mac's kind of plugin bundle.
 - Never start playback in the real window from an agent session unless the
   user asks: it comes out of their speakers. The self-tests never play.
 
 ## The user's copy
 
-The user opens dawbox from `/Applications`. That copy changes only when
-`cmake --build --preset release --target install-app` is run.
+The user opens dawbox from `/Applications` on their Mac. That copy changes
+only when `cmake --build --preset release --target install-app` is run. Both
+commands here are the Mac's: from Linux, say what is ready to be installed or
+opened and leave it for a session on the Mac.
 
 - When a change they should have is finished and verified, run it, and tell
   them to quit and reopen dawbox to get it.
@@ -89,6 +96,11 @@ The user opens dawbox from `/Applications`. That copy changes only when
   by `Timing` in `Session.cpp`, so every part agrees where a beat falls.
 - Errors the user can fix are thrown as `dawbox::Failure` with the full
   explanation as the message.
+- dawbox is built and tested on the Mac and on Linux, and a change has to work
+  on both. Where they differ, the Linux way is behind `#if JUCE_LINUX` (in
+  CMake, the Mac's is behind `if(APPLE)`), beside the Mac's lines and not in
+  place of them. Only one of the two can be tested from where you are: leave
+  the other's lines as they are, and say what should be checked there.
 
 ## JUCE
 

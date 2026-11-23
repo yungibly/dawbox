@@ -34,6 +34,18 @@ public:
     {
         folder = juce::File::getSpecialLocation (juce::File::tempDirectory)
                      .getChildFile ("dawbox-tests-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()));
+
+       #if JUCE_LINUX
+        // On Linux the temporary folder is often kept in memory, and is small,
+        // and these tests copy whole builds of the probe about. So they work
+        // beside the test program, in the build folder.
+        folder = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getSiblingFile (folder.getFileName());
+
+        // The copies a Controller loads its plugins from go in there too, to
+        // be cleared away with it and not collect in the user's cache.
+        setEnvironment ("DAWBOX_LOADED", folder.getChildFile ("loaded").getFullPathName());
+       #endif
+
         folder.createDirectory();
 
         // One beat of noise, different on each side, so a swapped channel or
@@ -130,6 +142,20 @@ public:
         expectSamples (audio, 1, start, count, [&] (int k) { return rightScale * noise.getSample (1, (k - start) % beat); }, tolerance, what + " (right)");
     }
 
+    /** Sets an environment variable, or clears it if the value is empty, and
+        returns what it held, to put back afterwards. */
+    static juce::String setEnvironment (const char* name, const juce::String& value)
+    {
+        const auto before = juce::SystemStats::getEnvironmentVariable (name, {});
+
+        if (value.isEmpty())
+            ::unsetenv (name);
+        else
+            ::setenv (name, value.toRawUTF8(), 1);
+
+        return before;
+    }
+
     void expectFailure (const juce::String& json, const juce::String& messageMustContain)
     {
         try
@@ -158,6 +184,7 @@ public:
         liveMixer();
         liveChanges();
         rebuiltPlugins();
+        copiesLoadedFrom();
         savingAndReopening();
         ownPluginFolder();
     }
@@ -813,6 +840,38 @@ public:
         }
     }
 
+    void copiesLoadedFrom()
+    {
+       #if JUCE_LINUX
+        const auto probeCopiesIn = [] (const juce::File& copies)
+        {
+            return copies.findChildFiles (juce::File::findDirectories, true, "Probe.vst3").size();
+        };
+
+        beginTest ("On Linux the copies plugins are loaded from are kept in the user's cache folder");
+        {
+            const auto home = folder.getChildFile ("home");
+            const auto cache = folder.getChildFile ("cache");
+
+            const auto usualLoaded = setEnvironment ("DAWBOX_LOADED", {});
+            const auto usualCache = setEnvironment ("XDG_CACHE_HOME", {});
+            const auto usualHome = setEnvironment ("HOME", home.getFullPathName());
+
+            const auto first = dawbox::loadPlugin (juce::File (DAWBOX_PROBE_A), 48000.0, 512, true);
+            expectEquals (probeCopiesIn (home.getChildFile (".cache/dawbox/loaded")), 1, "in ~/.cache/dawbox/loaded");
+
+            setEnvironment ("XDG_CACHE_HOME", cache.getFullPathName());
+
+            const auto second = dawbox::loadPlugin (juce::File (DAWBOX_PROBE_A), 48000.0, 512, true);
+            expectEquals (probeCopiesIn (cache.getChildFile ("dawbox/loaded")), 1, "or in $XDG_CACHE_HOME/dawbox/loaded when that is set");
+
+            setEnvironment ("HOME", usualHome);
+            setEnvironment ("XDG_CACHE_HOME", usualCache);
+            setEnvironment ("DAWBOX_LOADED", usualLoaded);
+        }
+       #endif
+    }
+
     void savingAndReopening()
     {
         beginTest ("A scenario written back out reads the same");
@@ -940,6 +999,20 @@ public:
 
             ::unsetenv ("DAWBOX_PLUGINS");
         }
+
+       #if JUCE_LINUX
+        beginTest ("On Linux the plugin folder is kept in ~/.config");
+        {
+            const auto home = folder.getChildFile ("home");
+            const auto usualPlugins = setEnvironment ("DAWBOX_PLUGINS", {});
+            const auto usualHome = setEnvironment ("HOME", home.getFullPathName());
+
+            expectEquals (dawbox::pluginFolder().getFullPathName(), home.getChildFile (".config/dawbox/Plugins").getFullPathName());
+
+            setEnvironment ("HOME", usualHome);
+            setEnvironment ("DAWBOX_PLUGINS", usualPlugins);
+        }
+       #endif
     }
 
 private:

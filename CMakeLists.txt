@@ -3,6 +3,13 @@ cmake_minimum_required(VERSION 3.25)
 # Must be set before project(). Matches the plugins this host exists to test.
 set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version")
 
+# On Linux, build with clang unless told otherwise: it is what the Mac builds
+# with, so warnings and behaviour match as closely as they can.
+if(CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
+    set(CMAKE_C_COMPILER clang)
+    set(CMAKE_CXX_COMPILER clang++)
+endif()
+
 project(dawbox VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -139,7 +146,9 @@ target_link_libraries(dawbox_app
 # The build signs only the program inside the app. The installed copy is
 # signed again as a whole app (still for this Mac only), which is what macOS
 # expects of something in /Applications.
-if(CMAKE_BUILD_TYPE STREQUAL "Release")
+#
+# Mac only: /Applications, ditto and codesign are all the Mac's.
+if(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     set(DAWBOX_INSTALLED_APP "/Applications/dawbox.app")
     set(DAWBOX_INSTALLING_APP "/Applications/.dawbox-installing.app")
 

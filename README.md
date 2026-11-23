@@ -63,6 +63,8 @@ Open dawbox from Applications, the Dock or Spotlight, add a loop with
   or a name to change it.
 - **Plugins**: a track's **+** lists what is in dawbox's plugin folder, or
   takes any `.vst3` file. Click a plugin's name to open its own window.
+- **Sidechains**: a plugin that has a sidechain input shows **sc:** and the
+  track that feeds it. Click it to choose another track, or nothing.
 - **Open, Save, Save As**: a session is a scenario file, the same kind the
   command line tool renders. Saving writes each plugin's state into a file
   beside it (`<name>-<track>-<slot>.state`) and brings any `params` the
@@ -186,6 +188,7 @@ the report says so; set `sampleRate` to match the file to play it untouched.
 | `state` | A file holding what the plugin itself writes when a host asks it to save (for a JUCE plugin, the bytes `getStateInformation` produces). This is how to load something that isn't a parameter, like a REM patch. The window writes these when it saves. |
 | `params` | Parameter settings, applied once, after the state. |
 | `automation` | Parameters drawn over time: a list of `[beat, value]` points for each. |
+| `sidechain` | The name of the track that feeds the plugin's sidechain input: `"sidechain": "Kick"`. Without it nothing is connected there. |
 
 **Naming a parameter**: use the ID it has in the plugin's source code (`"mix"`),
 which never changes. Its displayed name works too (`"Mix"`).
@@ -201,6 +204,33 @@ the song position, so it repeats each time round a loop. A plugin is told the
 new value once per block, as in most hosts: use a smaller `blockSize` for finer
 steps.
 
+**A sidechain** is what a ducker or a compressor listens to while it works on
+something else: the kick, for a plugin on the bass.
+
+```json
+"tracks": [
+  { "name": "Kick", "clips": [ { "file": "kick.wav", "loop": true } ] },
+  { "name": "Bass", "clips": [ { "file": "bass.wav", "loop": true } ],
+    "plugins": [ { "path": "Ducker.vst3", "sidechain": "Kick" } ] }
+]
+```
+
+- It names a track by its `name`. A track with no name of its own is
+  `"Track 1"`, `"Track 2"`, by its place in the list. Two tracks with the same
+  name can't be told apart, so neither can feed a sidechain.
+- What is sent is the track's sound after its own plugins and before its fader
+  and pan. Pulling the kick's fader all the way down leaves the bass ducking.
+- Any track can feed any other, whichever is written first, and one track can
+  feed several plugins. A plugin on the master can be fed from any track. What
+  can't be: a plugin fed from its own track, from the master, or tracks that
+  feed each other in a circle.
+- The sidechain arrives lined up with the plugin's own input, whatever latency
+  the plugins before either of them have.
+- The sidechain input is the plugin's first input after its main one. It is fed
+  in stereo, or summed to mono for a plugin that takes nothing else there (the
+  report's `warnings` say so). A plugin with no such input is an error.
+  `dawbox params <plugin>` says whether it has one (`sidechainInput`).
+
 ## What a render is
 
 - The transport plays from `render.from` for `render.beats`, going round the
@@ -211,6 +241,9 @@ steps.
 - A plugin that reports latency is compensated for: other tracks wait for it,
   and the delay is cut from the start of the file. A sound sits in the result
   where it sits in the scenario.
+- A track is played before any track whose plugins it feeds through a
+  sidechain. When the track that feeds a plugin is later than the plugin's own
+  input, the input waits for it, which counts as latency like any other.
 - Plugins start cold: created, given their state and settings, and played from
   the first sample.
 - The file is 32-bit float, so levels over full scale arrive as they are.
@@ -246,7 +279,8 @@ from the output, only evened out between tracks.
 
 `nanOrInf` counts broken samples, which should always be 0. `warnings` lists
 anything that was done for you and might matter, like converting a file's
-sample rate.
+sample rate. A plugin whose sidechain is fed has `"sidechain"` in its entry,
+with the name of the track that feeds it.
 
 For a closer look at a rendered file (spectrum, spectrogram, stats), use
 `pnpm audiotool` in the audio-plugins repo.
@@ -278,7 +312,7 @@ src/app/          the window: audio output, dialogs, plugin editor windows
   ui/             the page the window shows: plain HTML, CSS and JavaScript,
                   with a stand-in (mock.js) for previewing it in a browser
 tests/            EngineTests.cpp, and probe/: a plugin that reports what its
-                  host tells it, which the tests play through
+                  host tells it and feeds it, which the tests play through
 external/         JUCE, pinned as a git submodule
 build/, out/      generated; not committed
 ```

@@ -115,6 +115,10 @@ int render (const juce::StringArray& args)
         entry->setProperty ("version", plugin.version);
         entry->setProperty ("path", plugin.path);
         entry->setProperty ("latencySamples", plugin.latencySamples);
+
+        if (plugin.sidechain.isNotEmpty())
+            entry->setProperty ("sidechain", plugin.sidechain);
+
         entry->setProperty ("params", settingsToVar (plugin.params));
         plugins.add (entry);
     }
@@ -169,6 +173,7 @@ int params (const juce::StringArray& args)
     report->setProperty ("path", path.getFullPathName());
     report->setProperty ("inputs", plugin->getMainBusNumInputChannels());
     report->setProperty ("outputs", plugin->getMainBusNumOutputChannels());
+    report->setProperty ("sidechainInput", plugin->getBusCount (true) > 1);
     report->setProperty ("params", parameters);
 
     print (report);

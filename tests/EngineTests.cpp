@@ -72,11 +72,17 @@ public:
     }
 
     //==========================================================================
-    /** Renders a scenario written as JSON. PROBE and PROBE_B stand for the
-        paths of the two builds of the probe plugin. */
+    /** Fills in the paths of the three builds of the probe plugin. PROBE has a
+        stereo sidechain input, PROBE_B has none, PROBE_C has a mono one. */
+    static juce::String withProbes (const juce::String& json)
+    {
+        return json.replace ("PROBE_B", DAWBOX_PROBE_B).replace ("PROBE_C", DAWBOX_PROBE_C).replace ("PROBE", DAWBOX_PROBE_A);
+    }
+
+    /** Renders a scenario written as JSON. */
     dawbox::RenderResult play (const juce::String& json) const
     {
-        return dawbox::render (dawbox::Scenario::parse (json.replace ("PROBE_B", DAWBOX_PROBE_B).replace ("PROBE", DAWBOX_PROBE_A), folder));
+        return dawbox::render (dawbox::Scenario::parse (withProbes (json), folder));
     }
 
     /** A scenario with the noise on one track, through Probe with these
@@ -151,12 +157,15 @@ public:
         transport();
         pluginSettings();
         latency();
+        sidechains();
+        sidechainMistakes();
         sideBySide();
         files();
         mistakes();
         liveTransport();
         liveMixer();
         liveChanges();
+        liveSidechains();
         rebuiltPlugins();
         savingAndReopening();
         ownPluginFolder();
@@ -443,6 +452,280 @@ public:
     }
 
     //==========================================================================
+    // Sidechains. Kick is the noise for one beat, with its fader all the way
+    // down, so it is heard only through the sidechain it feeds. Bass's probe
+    // writes one side of what arrives at its sidechain into the right channel.
+
+    static juce::String kickAt (double at, const juce::String& rest = R"("gain": -120)")
+    {
+        return R"({ "name": "Kick", )" + rest + R"(, "clips": [ { "file": "noise.wav", "at": )" + juce::String (at) + " } ] }";
+    }
+
+    static juce::String bassHearing (const juce::String& side, const juce::String& probe = "PROBE")
+    {
+        return R"({ "name": "Bass", "plugins": [ { "path": ")" + probe + R"(", "sidechain": "Kick", "params": { "report": ")" + side + R"(" } } ] })";
+    }
+
+    static juce::String tracks (const juce::String& first, const juce::String& second, const juce::String& rest = R"("render": { "beats": 3 })")
+    {
+        return "{ " + rest + R"(, "tracks": [ )" + first + ", " + second + " ] }";
+    }
+
+    /** Checks that a channel is one beat of one side of the noise, starting at
+        `start`, and silent everywhere else. */
+    void expectOneBeatOfNoise (const juce::AudioBuffer<float>& audio, int channel, int noiseChannel, int start, const juce::String& what)
+    {
+        expectSamples (audio, channel, 0, audio.getNumSamples(),
+                       [&] (int k) { return k >= start && k < start + beat ? noise.getSample (noiseChannel, k - start) : 0.0f; }, 0.0f, what);
+    }
+
+    void sidechains()
+    {
+        beginTest ("A sidechain is fed the named track's sound, sample for sample");
+        {
+            const auto rightSide = play (tracks (kickAt (1), bassHearing ("sidechainRight")));
+            expectEquals (rightSide.audio.getNumSamples(), 3 * beat);
+            expectOneBeatOfNoise (rightSide.audio, 1, 1, beat, "the right side of the sidechain");
+            expectSamples (rightSide.audio, 0, 0, 3 * beat, [] (int) { return 0.0f; }, 0.0f, "nothing else is heard");
+
+            const auto leftSide = play (tracks (kickAt (1), bassHearing ("sidechainLeft")));
+            expectOneBeatOfNoise (leftSide.audio, 1, 0, beat, "the left side of the sidechain");
+
+            expectEquals (static_cast<int> (rightSide.plugins.size()), 1);
+            expectEquals (rightSide.plugins[0].sidechain, juce::String ("Kick"), "the report says what feeds it");
+            expect (rightSide.plugins[0].hasSidechainInput, "and that it has a sidechain input");
+        }
+
+        beginTest ("Without a sidechain named, nothing arrives there");
+        {
+            const auto result = play (tracks (kickAt (1, R"("gain": 0)"),
+                                              R"({ "name": "Bass", "plugins": [ { "path": "PROBE", "params": { "report": "sidechainRight" } } ] })"));
+
+            expectOneBeatOfNoise (result.audio, 1, 1, beat, "only Kick's own right side");
+            expect (result.plugins[0].sidechain.isEmpty() && result.plugins[0].hasSidechainInput, "the report says nothing feeds it");
+        }
+
+        beginTest ("What a track sends is taken before its fader and its pan");
+        {
+            // At -6 dB and hard left, the mix gets half of Kick's left side and
+            // none of its right. The sidechain gets all of both.
+            const auto result = play (tracks (kickAt (1, R"("gain": -6.0206, "pan": -1)"), bassHearing ("sidechainRight")));
+
+            expectOneBeatOfNoise (result.audio, 1, 1, beat, "the sidechain, at full level");
+            expectSamples (result.audio, 0, beat, beat, [&] (int k) { return 0.5f * noise.getSample (0, k - beat); }, 1.0e-5f, "the mix, turned down");
+        }
+
+        beginTest ("A track is played before the tracks it feeds, wherever it is written");
+        {
+            const auto result = play (tracks (bassHearing ("sidechainRight"), kickAt (1)));
+            expectOneBeatOfNoise (result.audio, 1, 1, beat, "fed from the track written after it");
+
+            // A chain written backwards: Top hears Middle, which hears Kick.
+            const juce::String hearing = R"("plugins": [ { "path": "PROBE", "params": { "report": "sidechainRight" }, "sidechain": )";
+            const auto chain = play (R"({ "render": { "beats": 3 }, "tracks": [ { "name": "Top", )" + hearing + R"("Middle" } ] },
+                                         { "name": "Middle", "gain": -120, )" + hearing + R"("Kick" } ] }, )" + kickAt (1) + " ] }");
+            expectOneBeatOfNoise (chain.audio, 1, 1, beat, "through two sidechains");
+        }
+
+        beginTest ("The sidechain arrives lined up with the plugin's own input, whichever of them is late");
+        {
+            // Kick's noise at beat 1, through a plugin that answers late. Bass's
+            // own noise at beat 0.5, through a late plugin and then the one
+            // with the sidechain, which can be late itself.
+            struct Case { int kick, before, own; };
+
+            for (const auto late : { Case { 100, 0, 0 }, Case { 0, 64, 0 }, Case { 100, 64, 0 }, Case { 30, 64, 0 },
+                                     Case { 0, 0, 50 }, Case { 100, 64, 50 }, Case { 30, 64, 50 } })
+            {
+                const auto delayOf = [] (int samples) { return R"("delay": ")" + juce::String (samples) + R"(")"; };
+
+                const auto result = play (R"({ "render": { "beats": 3 }, "tracks": [
+                    { "name": "Kick", "gain": -120, "clips": [ { "file": "noise.wav", "at": 1 } ],
+                      "plugins": [ { "path": "PROBE", "params": { )" + delayOf (late.kick) + R"( } } ] },
+                    { "name": "Bass", "clips": [ { "file": "noise.wav", "at": 0.5 } ],
+                      "plugins": [ { "path": "PROBE", "params": { )" + delayOf (late.before) + R"( } },
+                                   { "path": "PROBE", "sidechain": "Kick", "params": { "report": "sidechainRight", )" + delayOf (late.own) + R"( } } ] } ] })");
+
+                const auto which = " (Kick " + juce::String (late.kick) + " late, Bass " + juce::String (late.before)
+                                 + ", the plugin itself " + juce::String (late.own) + ")";
+
+                expectEquals (result.latencySamples, juce::jmax (late.kick, late.before) + late.own, "the latency" + which);
+                expectEquals (result.audio.getNumSamples(), 3 * beat);
+                expectOneBeatOfNoise (result.audio, 0, 0, beat / 2, "Bass's own sound" + which);
+                expectOneBeatOfNoise (result.audio, 1, 1, beat, "the sidechain" + which);
+            }
+        }
+
+        beginTest ("Other tracks still line up with a track that waited for its sidechain");
+        {
+            // Bass waits 100 samples for Kick. Keys, with nothing on it, must
+            // wait as long: together their left sides make exactly double.
+            const auto result = play (R"({ "render": { "beats": 2 }, "tracks": [
+                { "name": "Kick", "gain": -120, "clips": [ { "file": "noise.wav" } ], "plugins": [ { "path": "PROBE", "params": { "delay": "100" } } ] },
+                { "name": "Bass", "clips": [ { "file": "noise.wav", "at": 0.5 } ], "plugins": [ { "path": "PROBE", "sidechain": "Kick", "params": { "report": "sidechainRight" } } ] },
+                { "name": "Keys", "pan": -1, "clips": [ { "file": "noise.wav", "at": 0.5 } ] } ] })");
+
+            expectEquals (result.latencySamples, 100);
+            expectSamples (result.audio, 0, 0, 2 * beat,
+                           [&] (int k) { return k >= beat / 2 && k < beat / 2 + beat ? 2.0f * noise.getSample (0, k - beat / 2) : 0.0f; }, 0.0f, "both left sides together");
+            expectOneBeatOfNoise (result.audio, 1, 1, 0, "the sidechain");
+        }
+
+        beginTest ("The sidechain follows the transport round the loop");
+        {
+            // The odd block size makes the end of the loop fall inside a block.
+            for (const auto kickLate : { 0, 100 })
+            {
+                const auto result = play (R"({ "blockSize": 441, "loop": [1, 2], "render": { "beats": 4 }, "tracks": [
+                    { "name": "Kick", "gain": -120, "clips": [ { "file": "noise.wav", "at": 1 } ],
+                      "plugins": [ { "path": "PROBE", "params": { "delay": ")" + juce::String (kickLate) + R"(" } } ] }, )"
+                                          + bassHearing ("sidechainRight") + " ] }");
+
+                expectEquals (result.audio.getNumSamples(), 4 * beat);
+                expectSamples (result.audio, 1, 0, 4 * beat, [&] (int k) { return k < beat ? 0.0f : noise.getSample (1, k % beat); }, 0.0f,
+                               "three times round, with Kick " + juce::String (kickLate) + " late");
+            }
+        }
+
+        beginTest ("A plugin on the master can be fed from a track");
+        {
+            // By the master the mix is as late as the slowest track (100) and
+            // then the plugin before this one (20). Kick is not late at all.
+            const auto result = play (R"({ "render": { "beats": 2 }, "tracks": [ )" + kickAt (0.5) + R"(,
+                { "name": "Keys", "clips": [ { "file": "noise.wav" } ], "plugins": [ { "path": "PROBE", "params": { "delay": "100" } } ] } ],
+                "master": { "plugins": [ { "path": "PROBE", "params": { "delay": "20" } },
+                                         { "path": "PROBE", "sidechain": "Kick", "params": { "report": "sidechainRight" } } ] } })");
+
+            expectEquals (result.latencySamples, 120);
+            expectOneBeatOfNoise (result.audio, 0, 0, 0, "the mix");
+            expectOneBeatOfNoise (result.audio, 1, 1, beat / 2, "the sidechain");
+            expectEquals (result.plugins[2].track, juce::String ("Master"));
+            expectEquals (result.plugins[2].sidechain, juce::String ("Kick"));
+        }
+
+        beginTest ("A track without a name can be named by its number");
+        {
+            const auto result = play (R"({ "render": { "beats": 3 }, "tracks": [
+                { "gain": -120, "clips": [ { "file": "noise.wav", "at": 1 } ] },
+                { "plugins": [ { "path": "PROBE", "sidechain": "Track 1", "params": { "report": "sidechainRight" } } ] } ] })");
+
+            expectOneBeatOfNoise (result.audio, 1, 1, beat, "fed from Track 1");
+        }
+
+        beginTest ("A mono sidechain input is fed both sides, summed, and the report says so");
+        {
+            const auto result = play (tracks (kickAt (1), bassHearing ("sidechainLeft", "PROBE_C")));
+
+            expectSamples (result.audio, 1, 0, 3 * beat,
+                           [&] (int k) { return k >= beat && k < 2 * beat ? 0.5f * noise.getSample (0, k - beat) + 0.5f * noise.getSample (1, k - beat) : 0.0f; },
+                           1.0e-7f, "half of each side");
+            expect (result.warnings.joinIntoString (" ").contains ("mono sidechain"), "a warning mentions it");
+        }
+
+        beginTest ("A sidechain the plugin ignores leaves the mix exactly as it was");
+        {
+            // Latency here and there, a loop, and a probe on Two that takes no
+            // notice of its sidechain. Fed or not, and whichever of the plugin's
+            // input and its sidechain has to wait for the other, every sample
+            // must come out the same.
+            const auto scenario = [] (const juce::String& sidechain, int threeLate)
+            {
+                return R"({ "blockSize": 441, "loop": [1, 3], "render": { "beats": 6, "tail": 0.1 }, "tracks": [
+                    { "name": "One", "gain": -3, "clips": [ { "file": "noise.wav", "loop": true } ],
+                      "plugins": [ { "path": "PROBE", "params": { "delay": "100", "gain": 0.5 } } ] },
+                    { "name": "Two", "pan": 0.25, "clips": [ { "file": "noise.wav", "at": 0.5 } ],
+                      "plugins": [ { "path": "PROBE", "params": { "delay": "30" } }, { "path": "PROBE", )" + sidechain + R"("params": { "gain": 0.8 } } ] },
+                    { "name": "Three", "pan": -0.5, "clips": [ { "file": "mono.wav", "at": 1 } ],
+                      "plugins": [ { "path": "PROBE", "params": { "delay": ")" + juce::String (threeLate) + R"(" } } ] } ],
+                    "master": { "gain": -2, "plugins": [ { "path": "PROBE", "params": { "delay": "10" } } ] } })";
+            };
+
+            for (const auto threeLate : { 10, 70, 250 })
+            {
+                const auto without = play (scenario ({}, threeLate));
+                const auto with = play (scenario (R"("sidechain": "Three", )", threeLate));
+
+                expectEquals (with.latencySamples, without.latencySamples);
+                expectEquals (with.audio.getNumSamples(), without.audio.getNumSamples());
+
+                for (int channel = 0; channel < 2; ++channel)
+                    expectSamples (with.audio, channel, 0, without.audio.getNumSamples(), [&] (int k) { return without.audio.getSample (channel, k); },
+                                   0.0f, "with Three " + juce::String (threeLate) + " late");
+            }
+        }
+
+        beginTest ("A scenario with sidechains written back out reads the same");
+        {
+            const auto original = dawbox::Scenario::parse (withProbes (R"({ "render": { "beats": 3 }, "tracks": [ )" + bassHearing ("sidechainRight") + ", " + kickAt (1) + R"( ],
+                "master": { "plugins": [ { "path": "PROBE", "sidechain": "Bass" } ] } })"), folder);
+
+            const auto written = original.toJson (folder);
+            const auto reread = dawbox::Scenario::parse (written, folder);
+
+            expect (written.contains ("\"sidechain\": \"Kick\"") && written.contains ("\"sidechain\": \"Bass\""), "the sidechains are written");
+            expectEquals (reread.toJson (folder), written, "writing it again changes nothing");
+
+            const auto first = dawbox::render (original);
+            const auto second = dawbox::render (reread);
+
+            expectOneBeatOfNoise (first.audio, 1, 1, beat, "the original");
+            expectOneBeatOfNoise (second.audio, 1, 1, beat, "read back");
+        }
+    }
+
+    void sidechainMistakes()
+    {
+        const juce::String kick = R"({ "name": "Kick", "clips": [ { "file": "noise.wav" } ] })";
+        const auto fedFrom = [] (const juce::String& name, const juce::String& source, const juce::String& probe = "PROBE")
+        {
+            return R"({ "name": ")" + name + R"(", "plugins": [ { "path": ")" + probe + R"(", "sidechain": )" + source + " } ] }";
+        };
+        const auto scenario = [] (const juce::String& trackList, const juce::String& master = R"({ })")
+        {
+            return R"({ "render": { "beats": 1 }, "tracks": [ )" + trackList + R"( ], "master": )" + master + " }";
+        };
+
+        beginTest ("Mistakes about sidechains are explained, naming the setting");
+        {
+            expectFailure (scenario (kick + ", " + fedFrom ("Bass", R"("Drums")")),
+                           R"(tracks[1].plugins[0].sidechain is "Drums", but no track is called that. The tracks are: Kick, Bass)");
+
+            expectFailure (scenario (kick + ", " + kick + ", " + fedFrom ("Bass", R"("Kick")")),
+                           R"(tracks[2].plugins[0].sidechain is "Kick", but 2 tracks are called that)");
+
+            expectFailure (scenario (kick + ", " + fedFrom ("Bass", R"("Bass")")),
+                           R"(tracks[1].plugins[0].sidechain is "Bass", the track the plugin is on)");
+
+            expectFailure (scenario (kick + ", " + fedFrom ("Bass", R"("Master")")), "The master can't feed a sidechain");
+            expectFailure (scenario (kick + ", " + fedFrom ("Bass", "3")), "tracks[1].plugins[0].sidechain must be text");
+            expectFailure (scenario (kick + ", " + fedFrom ("Bass", R"("")")), "tracks[1].plugins[0].sidechain must be text");
+
+            expectFailure (scenario (kick, R"({ "plugins": [ { "path": "PROBE" }, { "path": "PROBE", "sidechain": "Drums" } ] })"),
+                           R"(master.plugins[1].sidechain is "Drums", but no track is called that)");
+        }
+
+        beginTest ("Tracks that feed each other in a circle are refused, and the circle is spelt out");
+        {
+            expectFailure (scenario (fedFrom ("A", R"("B")") + ", " + fedFrom ("B", R"("A")")),
+                           "tracks[0].plugins[0].sidechain makes a loop of tracks feeding each other: A is fed from B, and B is fed from A");
+
+            // Lead is fed from the circle without being part of it: the
+            // setting named is one that is.
+            expectFailure (scenario (fedFrom ("Lead", R"("A")") + ", " + fedFrom ("A", R"("B")") + ", " + fedFrom ("B", R"("C")") + ", " + fedFrom ("C", R"("A")")),
+                           "tracks[1].plugins[0].sidechain makes a loop of tracks feeding each other: A is fed from B, and B is fed from C, and C is fed from A");
+        }
+
+        beginTest ("A plugin with no sidechain input can't be given one");
+        {
+            expectFailure (scenario (kick + ", " + fedFrom ("Bass", R"("Kick")", "PROBE_B")),
+                           R"(tracks[1].plugins[0].sidechain is "Kick", but Probe has no sidechain input)");
+
+            expectFailure (scenario (kick, R"({ "plugins": [ { "path": "PROBE_B", "sidechain": "Kick" } ] })"),
+                           R"(master.plugins[0].sidechain is "Kick", but Probe has no sidechain input)");
+        }
+    }
+
+    //==========================================================================
     void sideBySide()
     {
         beginTest ("Two builds of one plugin, same name and ID, run side by side");
@@ -517,18 +800,16 @@ public:
     // The live side: a Controller driven by commands, with the audio device's
     // callback played by hand.
 
-    /** A command written as JSON. FOLDER, PROBE and PROBE_B are filled in. */
+    /** A command written as JSON. FOLDER and the probes' paths are filled in. */
     juce::var command (const juce::String& json) const
     {
-        return juce::JSON::parse (json.replace ("FOLDER", folder.getFullPathName())
-                                      .replace ("PROBE_B", DAWBOX_PROBE_B)
-                                      .replace ("PROBE", DAWBOX_PROBE_A));
+        return juce::JSON::parse (withProbes (json.replace ("FOLDER", folder.getFullPathName())));
     }
 
     /** Writes a scenario file into the test folder and returns the command that opens it. */
     juce::var opening (const juce::String& name, const juce::String& json) const
     {
-        folder.getChildFile (name).replaceWithText (json.replace ("PROBE_B", DAWBOX_PROBE_B).replace ("PROBE", DAWBOX_PROBE_A));
+        folder.getChildFile (name).replaceWithText (withProbes (json));
         return command (R"({ "do": "open", "path": "FOLDER/)" + name + R"(" })");
     }
 
@@ -775,6 +1056,140 @@ public:
             // A beat at 120 bpm is 22,050 samples at 44.1 kHz.
             expectSamples (pump (controller, 256, 256), 1, 0, 256, [] (int) { return 22050.0f; }, 0.0f, "positions are in the new rate");
             expectEquals (static_cast<double> (controller.getState()["sampleRate"]), 44100.0);
+        }
+    }
+
+    // Kick's noise going round a one-beat loop with its fader down, and Bass's
+    // probe writing the right side of its sidechain into the right channel.
+    // SIDECHAIN is where the scenario says, or doesn't, what feeds it.
+    const juce::String sidechainScenario = R"({ "loop": [0, 1], "tracks": [
+        { "name": "Kick", "gain": -120, "clips": [ { "file": "noise.wav", "loop": true } ] },
+        { "name": "Bass", "plugins": [ { "path": "PROBE", SIDECHAIN "params": { "report": "sidechainRight" } } ] } ] })";
+
+    const juce::String fedScenario = sidechainScenario.replace ("SIDECHAIN", R"("sidechain": "Kick",)");
+    const juce::String unfedScenario = sidechainScenario.replace ("SIDECHAIN", "");
+
+    void liveSidechains()
+    {
+        const auto silent = [] (int) { return 0.0f; };
+
+        beginTest ("Live: a session opened with a sidechain plays with it");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("fed.json", fedScenario));
+            controller.handle (command (R"({ "do": "play" })"));
+
+            // 441 does not divide the loop, so its end falls inside a device buffer.
+            const auto played = pump (controller, 3 * beat, 441);
+            expectSamples (played, 1, 0, 3 * beat, [&] (int k) { return noise.getSample (1, k % beat); }, 0.0f, "the sidechain, three times round");
+            expectSamples (played, 0, 0, 3 * beat, silent, 0.0f, "and nothing else");
+
+            const auto state = controller.getState();
+            expectEquals (state["tracks"][1]["plugins"][0]["sidechain"].toString(), juce::String ("Kick"));
+            expect (static_cast<bool> (state["tracks"][1]["plugins"][0]["sidechainInput"]), "the state says the plugin has a sidechain input");
+        }
+
+        beginTest ("Live: setSidechain feeds a plugin from a track, and from nothing again");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("unfed.json", unfedScenario));
+            controller.handle (command (R"({ "do": "play" })"));
+            expectSamples (pump (controller, 1024), 1, 0, 1024, silent, 0.0f, "nothing arrives before");
+            expectEquals (controller.getState()["tracks"][1]["plugins"][0]["sidechain"].toString(), juce::String());
+
+            controller.handle (command (R"({ "do": "setSidechain", "track": 1, "slot": 0, "from": 0 })"));
+            expectSamples (pump (controller, 2048), 1, 0, 2048, [&] (int k) { return noise.getSample (1, 1024 + k); }, 0.0f, "Kick arrives, at the same place");
+            expectEquals (controller.getState()["tracks"][1]["plugins"][0]["sidechain"].toString(), juce::String ("Kick"));
+            expect (static_cast<bool> (controller.getState()["unsaved"]), "the session knows it has changed");
+
+            controller.handle (command (R"({ "do": "setSidechain", "track": 1, "slot": 0 })"));
+            expectSamples (pump (controller, 1024), 1, 0, 1024, silent, 0.0f, "and stops arriving");
+            expectEquals (controller.getState()["tracks"][1]["plugins"][0]["sidechain"].toString(), juce::String());
+        }
+
+        beginTest ("Live: a sidechain that can't be is refused, and nothing changes");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("fed.json", fedScenario));
+            controller.handle (command (R"({ "do": "addPlugin", "track": 0, "path": "PROBE" })"));
+            controller.handle (command (R"({ "do": "addPlugin", "track": 1, "path": "PROBE_B" })"));
+            controller.handle (command (R"({ "do": "play" })"));
+
+            expectCommandFails (controller, R"({ "do": "setSidechain", "track": 1, "slot": 0, "from": 1 })", "the track the plugin is on");
+            expectCommandFails (controller, R"({ "do": "setSidechain", "track": 0, "slot": 0, "from": 1 })", "makes a loop of tracks feeding each other");
+            expectCommandFails (controller, R"({ "do": "setSidechain", "track": 1, "slot": 1, "from": 0 })", "Probe has no sidechain input");
+            expectCommandFails (controller, R"({ "do": "setSidechain", "track": 1, "slot": 0, "from": 5 })", "there is no track 5");
+            expectCommandFails (controller, R"({ "do": "setSidechain", "track": 1, "slot": 4, "from": 0 })", "slot 4");
+            expectCommandFails (controller, R"({ "do": "setSidechain", "track": 1, "slot": 0, "from": "Kick" })", "\"from\", as a number");
+            expectCommandFails (controller, R"({ "do": "setSidechain", "track": 1, "from": 0 })", "\"slot\", as a number");
+
+            const auto state = controller.getState();
+            expectEquals (state["tracks"][1]["plugins"][0]["sidechain"].toString(), juce::String ("Kick"), "still fed from Kick");
+            expectEquals (state["tracks"][0]["plugins"][0]["sidechain"].toString(), juce::String());
+            expect (! static_cast<bool> (state["tracks"][1]["plugins"][1]["sidechainInput"]), "the state says which plugin has no sidechain input");
+            expectSamples (pump (controller, 1024), 1, 0, 1024, [&] (int k) { return noise.getSample (1, k); }, 0.0f, "and still playing");
+        }
+
+        beginTest ("Live: a plugin on the master can be fed from a track");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("unfed.json", unfedScenario));
+            controller.handle (command (R"({ "do": "removePlugin", "track": 1, "slot": 0 })"));
+            controller.handle (command (R"({ "do": "addPlugin", "track": "master", "path": "PROBE" })"));
+            controller.handle (command (R"({ "do": "setSidechain", "track": "master", "slot": 0, "from": 0 })"));
+            expectEquals (controller.getState()["master"]["plugins"][0]["sidechain"].toString(), juce::String ("Kick"));
+            expect (controller.getPlugin (-1, 0)->getBus (true, 1)->isEnabled(), "its sidechain input is switched on");
+        }
+
+        beginTest ("Live: a sidechain follows its track through a rename, and goes when the track does");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("fed.json", fedScenario));
+            controller.handle (command (R"({ "do": "play" })"));
+
+            controller.handle (command (R"({ "do": "renameTrack", "track": 0, "name": "Drum" })"));
+            expectEquals (controller.getState()["tracks"][1]["plugins"][0]["sidechain"].toString(), juce::String ("Drum"));
+            expectSamples (pump (controller, 1024), 1, 0, 1024, [&] (int k) { return noise.getSample (1, k); }, 0.0f, "still fed");
+
+            expectCommandFails (controller, R"({ "do": "renameTrack", "track": 1, "name": "Drum" })", "2 tracks are called that");
+            expectEquals (controller.getState()["tracks"][1]["name"].toString(), juce::String ("Bass"), "the name is as it was");
+
+            // Rebuilding the session, which adding a track does, must still find the renamed track.
+            controller.handle (command (R"({ "do": "addTrack", "file": "FOLDER/mono.wav" })"));
+            expectSamples (pump (controller, 1024), 1, 0, 1024, [&] (int k) { return noise.getSample (1, 1024 + k); }, 0.0f, "still fed after a change");
+
+            controller.handle (command (R"({ "do": "removeTrack", "track": 0 })"));
+            expectEquals (controller.getState()["tracks"][0]["name"].toString(), juce::String ("Bass"));
+            expectEquals (controller.getState()["tracks"][0]["plugins"][0]["sidechain"].toString(), juce::String(), "fed from nothing now");
+            expectSamples (pump (controller, 1024), 1, 0, 1024, silent, 0.0f, "and nothing arrives");
+        }
+
+        beginTest ("Live: saving keeps the sidechain");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("unfed.json", unfedScenario));
+            controller.handle (command (R"({ "do": "setSidechain", "track": 1, "slot": 0, "from": 0 })"));
+            controller.handle (command (R"({ "do": "saveAs", "path": "FOLDER/saved/fed.json" })"));
+
+            expect (folder.getChildFile ("saved/fed.json").loadFileAsString().contains ("\"sidechain\": \"Kick\""), "it is in the file");
+
+            dawbox::Controller reopened;
+            reopened.handle (command (R"({ "do": "open", "path": "FOLDER/saved/fed.json" })"));
+            reopened.handle (command (R"({ "do": "play" })"));
+            expectSamples (pump (reopened, 4096), 1, 0, 4096, [&] (int k) { return noise.getSample (1, k); }, 0.0f, "played from the saved file");
+        }
+
+        beginTest ("Live: a new track gets a name no other track has");
+        {
+            dawbox::Controller controller;
+            controller.handle (command (R"({ "do": "addTrack", "file": "FOLDER/noise.wav" })"));
+            controller.handle (command (R"({ "do": "addTrack", "file": "FOLDER/noise.wav" })"));
+            controller.handle (command (R"({ "do": "addTrack", "file": "FOLDER/noise.wav" })"));
+
+            const auto state = controller.getState();
+            expectEquals (state["tracks"][0]["name"].toString(), juce::String ("noise"));
+            expectEquals (state["tracks"][1]["name"].toString(), juce::String ("noise 2"));
+            expectEquals (state["tracks"][2]["name"].toString(), juce::String ("noise 3"));
         }
     }
 

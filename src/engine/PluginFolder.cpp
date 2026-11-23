@@ -13,8 +13,14 @@ juce::File pluginFolder()
     if (const auto chosen = juce::SystemStats::getEnvironmentVariable ("DAWBOX_PLUGINS", {}); chosen.isNotEmpty())
         return juce::File::getCurrentWorkingDirectory().getChildFile (chosen);
 
+   #if JUCE_LINUX
+    // ~/.config/dawbox/Plugins
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+        .getChildFile ("dawbox/Plugins");
+   #else
     return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
         .getChildFile ("Application Support/dawbox/Plugins");
+   #endif
 }
 
 std::vector<InstalledPlugin> listInstalledPlugins()

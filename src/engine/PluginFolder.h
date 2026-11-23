@@ -14,8 +14,9 @@ namespace dawbox
         Plugins/REM.vst3                 the unlabelled, everyday build
         Plugins/softer-reverb/REM.vst3   another build, labelled "softer-reverb"
 
-    It is ~/Library/Application Support/dawbox/Plugins, unless the environment
-    variable DAWBOX_PLUGINS names another folder. */
+    It is ~/Library/Application Support/dawbox/Plugins (on Linux,
+    ~/.config/dawbox/Plugins), unless the environment variable DAWBOX_PLUGINS
+    names another folder. */
 juce::File pluginFolder();
 
 struct InstalledPlugin

@@ -17,7 +17,11 @@ namespace dawbox
     under a name that changes with every rebuild, and loaded from there. A
     program can only hold one version of the code at a given path, so this is
     what lets a long-running dawbox load a plugin again after it was rebuilt
-    and get the new build, with no restart. */
+    and get the new build, with no restart.
+
+    The copies go in dawbox's temporary folder (on Linux, in
+    ~/.cache/dawbox/loaded, or under $XDG_CACHE_HOME if that is set), unless
+    the environment variable DAWBOX_LOADED names another folder. */
 std::unique_ptr<juce::AudioPluginInstance> loadPlugin (const juce::File& bundle, double sampleRate, int blockSize,
                                                        bool fromPrivateCopy = false);
 
@@ -26,8 +30,9 @@ std::unique_ptr<juce::AudioPluginInstance> loadPlugin (const juce::File& bundle,
     replaced). */
 juce::String buildStampOf (const juce::File& bundle);
 
-/** Copies a plugin bundle faithfully, code signature included. The copy
-    appears at `destination` all at once or not at all. Throws Failure. */
+/** Copies a plugin bundle faithfully, code signature included (on Linux,
+    dates, permissions and links). The copy appears at `destination` all at
+    once or not at all. Throws Failure. */
 void copyBundle (const juce::File& source, const juce::File& destination);
 
 /** Finds a parameter by the ID it has in the plugin's source code ("mix"), by

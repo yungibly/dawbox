@@ -6,6 +6,10 @@
  #include <juce_audio_processors/juce_audio_processors.h>
 #endif
 
+#if JUCE_LINUX
+ #include <sys/stat.h>
+#endif
+
 namespace dawbox
 {
 
@@ -22,6 +26,24 @@ using Vst3Format = juce::VST3PluginFormatHeadless;
 const char* const wrapperTag = "VST3PluginState";
 const char* const pluginDataTag = "IComponent";
 
+/** The folder that holds the builds copied to be loaded from. */
+juce::File loadedCopiesFolder()
+{
+    if (const auto chosen = juce::SystemStats::getEnvironmentVariable ("DAWBOX_LOADED", {}); chosen.isNotEmpty())
+        return juce::File::getCurrentWorkingDirectory().getChildFile (chosen);
+
+   #if JUCE_LINUX
+    // On disk, in the user's cache folder. The temporary folder on Linux is
+    // often kept in memory, and is small.
+    const auto cache = juce::SystemStats::getEnvironmentVariable ("XDG_CACHE_HOME", {});
+
+    return (juce::File::isAbsolutePath (cache) ? juce::File (cache) : juce::File ("~/.cache")).getChildFile ("dawbox/loaded");
+   #else
+    return juce::File::getSpecialLocation (juce::File::tempDirectory)
+                          .getChildFile ("dawbox-loaded");
+   #endif
+}
+
 /** Where a build is copied to be loaded from: a folder of its own, named after
     where the plugin lives and which build it is. */
 juce::File privateCopyOf (const juce::File& bundle)
@@ -31,8 +53,7 @@ juce::File privateCopyOf (const juce::File& bundle)
     if (stamp.isEmpty())
         return bundle;  // nothing to copy: loading it will say what is wrong
 
-    const auto copy = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                          .getChildFile ("dawbox-loaded")
+    const auto copy = loadedCopiesFolder()
                           .getChildFile (juce::String::toHexString (bundle.getFullPathName().hashCode64()) + "-" + stamp)
                           .getChildFile (bundle.getFileName());
 
@@ -42,6 +63,40 @@ juce::File privateCopyOf (const juce::File& bundle)
     return copy;
 }
 
+/** The files in a bundle that are the plugin's code. */
+juce::Array<juce::File> binariesOf (const juce::File& bundle)
+{
+   #if JUCE_LINUX
+    // A Linux VST3 keeps its code in a folder named after the kind of machine
+    // it runs on: Contents/x86_64-linux/Probe.so
+    juce::Array<juce::File> binaries;
+
+    for (const auto& folder : bundle.getChildFile ("Contents").findChildFiles (juce::File::findDirectories, false, "*-linux"))
+        binaries.addArray (folder.findChildFiles (juce::File::findFiles, false));
+
+    return binaries;
+   #else
+    return bundle.getChildFile ("Contents/MacOS").findChildFiles (juce::File::findFiles, false);
+   #endif
+}
+
+/** When a file was last written, in milliseconds. */
+juce::int64 lastWritten (const juce::File& file)
+{
+   #if JUCE_LINUX
+    // JUCE gives this in whole seconds on Linux, and two builds can be made
+    // within one second, so the file system is asked directly.
+    struct stat info;
+
+    if (::stat (file.getFullPathName().toRawUTF8(), &info) != 0)
+        return 0;
+
+    return static_cast<juce::int64> (info.st_mtim.tv_sec) * 1000 + info.st_mtim.tv_nsec / 1000000;
+   #else
+    return file.getLastModificationTime().toMilliseconds();
+   #endif
+}
+
 } // namespace
 
 juce::String buildStampOf (const juce::File& bundle)
@@ -49,9 +104,9 @@ juce::String buildStampOf (const juce::File& bundle)
     juce::int64 newest = 0;
     juce::int64 size = 0;
 
-    for (const auto& binary : bundle.getChildFile ("Contents/MacOS").findChildFiles (juce::File::findFiles, false))
+    for (const auto& binary : binariesOf (bundle))
     {
-        newest = juce::jmax (newest, binary.getLastModificationTime().toMilliseconds());
+        newest = juce::jmax (newest, lastWritten (binary));
         size += binary.getSize();
     }
 
@@ -68,11 +123,20 @@ void copyBundle (const juce::File& source, const juce::File& destination)
     const auto unfinished = destination.getSiblingFile (destination.getFileName() + ".copying");
     unfinished.deleteRecursively();
 
+   #if JUCE_LINUX
+    // cp -a keeps everything about the folder: dates, permissions, links.
+    // Copying "source/." copies what is in it, even if it is itself a link.
+    juce::ChildProcess copy;
+
+    if (! copy.start (juce::StringArray { "cp", "-a", source.getFullPathName() + "/.", unfinished.getFullPathName() }))
+        throw Failure ("Couldn't run cp to copy the plugin");
+   #else
     // ditto keeps everything about a bundle, its code signature included.
     juce::ChildProcess copy;
 
     if (! copy.start (juce::StringArray { "/usr/bin/ditto", source.getFullPathName(), unfinished.getFullPathName() }))
         throw Failure ("Couldn't run ditto to copy the plugin");
+   #endif
 
     const auto output = copy.readAllProcessOutput();
 

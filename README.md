@@ -25,6 +25,11 @@ It comes in two parts that run the same engine:
 - **dawbox, the window**, plays a scenario live, with a transport, a fader and
   pan for each track, and each plugin's own editor. This is for listening.
 
+dawbox is made on a Mac and also runs on Linux. Linux is for the command line
+tool and the tests. The window is built there too and passes its self-test,
+but nobody has listened through it there, and the commands marked *Mac only*
+below don't apply.
+
 ## Commands
 
 Run these from the repo root.
@@ -33,25 +38,28 @@ Run these from the repo root.
 | --- | --- |
 | `cmake --preset release` | Sets up the build. Once, and again after adding files. |
 | `cmake --build --preset release` | Builds the tool, the window, the probe plugin and the tests. |
-| `cmake --build --preset release --target install-app` | Puts the window in `/Applications` as dawbox, replacing the copy there. A dawbox that is open carries on as it was until it is quit and reopened. |
+| `cmake --build --preset release --target install-app` | *Mac only.* Puts the window in `/Applications` as dawbox, replacing the copy there. A dawbox that is open carries on as it was until it is quit and reopened. |
 | `ctest --preset release` | Runs the tests. Takes a couple of seconds. |
 | `build/release/dawbox render <scenario.json> <out.wav>` | Plays a scenario and writes what comes out of the master. |
 | `build/release/dawbox params <plugin.vst3>` | Lists a plugin's parameters. |
 | `build/release/dawbox plugins` | Lists what is in dawbox's own plugin folder, and where the folder is. |
 | `build/release/dawbox install <plugin.vst3> [--as <label>]` | Copies a build into that folder, for the window to offer. |
-| `open -a /Applications/dawbox.app [scenario.json]` | Opens the window, on that scenario if one is given. A dawbox that is already open switches to it. |
+| `open -a /Applications/dawbox.app [scenario.json]` | *Mac only.* Opens the window, on that scenario if one is given. A dawbox that is already open switches to it. |
 
 `dev` in place of `release` gives a debug build with JUCE's assertions on: the
 one to use while changing dawbox itself.
 
 The app as built is at `build/<preset>/app.noindex/dawbox.app`. The folder's
 name keeps Spotlight from listing the build copies beside the installed one.
+On Linux the same folder holds a plain program, `dawbox`, and no app.
 
 The tool's commands print a JSON report on standard output. Anything wrong is
 explained on standard error, naming the setting or file at fault, and the exit
 code is 1.
 
 ## The window
+
+This section is about the Mac, the only place the window has been used.
 
 Open dawbox from Applications, the Dock or Spotlight, add a loop with
 **+ Add audio**, and press Space.
@@ -93,7 +101,7 @@ MIDI. Those are done by editing the scenario file, then pressing Reload.
 
 `~/Library/Application Support/dawbox/Plugins` is the only place dawbox looks
 for plugins by itself, and nowhere a DAW looks. It can be as messy as
-development needs.
+development needs. On Linux it is `~/.config/dawbox/Plugins`.
 
 ```
 Plugins/REM.vst3                   the everyday build
@@ -107,6 +115,18 @@ audio-plugins repo, `pnpm dawbox <plugin> [label]` builds and installs in one go
 
 To remove a build, delete it from the folder. The environment variable
 `DAWBOX_PLUGINS` moves the folder, which the tests use.
+
+### The copies plugins are loaded from
+
+`dawbox render` loads each plugin from the file the scenario names. The
+window loads it from a copy, a new one for every build, which is how it can
+switch to a rebuilt plugin without being restarted. The tests do the same.
+
+The copies are kept in dawbox's temporary folder on the Mac. On Linux they are
+in `~/.cache/dawbox/loaded` (or `$XDG_CACHE_HOME/dawbox/loaded`, if that is
+set), which is on disk: `/tmp` there is often kept in memory, and is small.
+The environment variable `DAWBOX_LOADED` moves the folder, which the tests
+use.
 
 ## Writing a scenario
 
@@ -172,7 +192,7 @@ know is an error, not something it quietly ignores.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `file` | required | WAV, AIFF, FLAC, or anything else macOS can read. |
+| `file` | required | WAV, AIFF, FLAC, or anything else macOS can read. On Linux: WAV, AIFF, FLAC, Ogg, Opus or MP3, but not M4A or CAF. |
 | `at` | 0 | Where it starts. |
 | `length` | the file's length | In beats. Shorter than the file cuts it off. |
 | `loop` | false | Repeats the file end to end for the whole `length`, or for ever without one. |
@@ -319,11 +339,23 @@ build/, out/      generated; not committed
 
 ## Setting up on a new machine
 
-Needs Xcode, plus:
+On a Mac it needs Xcode, plus:
 
 ```bash
 brew install cmake ninja
 ```
+
+On Linux (Ubuntu or Debian) it needs the compiler, the build tools and the
+libraries JUCE is built on:
+
+```bash
+sudo apt install clang cmake ninja-build libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgl1-mesa-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+```
+
+It is built with clang there, as on the Mac, unless `CXX` names another
+compiler.
+
+Then, on either:
 
 ```bash
 git submodule update --init --depth 1

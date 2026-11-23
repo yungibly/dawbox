@@ -47,6 +47,7 @@ struct PluginSlot
     juce::MemoryBlock stateData;                              // the same, held in memory: used instead of the file when present
     std::vector<std::pair<juce::String, ParamValue>> params;  // set once, before playback starts
     std::vector<AutomationLane> automation;
+    juce::String sidechain;                                   // the name of the track that feeds its sidechain input; empty for none
 };
 
 struct Clip
@@ -89,6 +90,19 @@ struct Scenario
 
     std::vector<Track> tracks;
     Track master;  // gain and plugins only
+
+    /** The track a plugin's sidechain names, as its place in `tracks`, or
+        nullopt when no track, or more than one, has that name. */
+    std::optional<size_t> trackNamed (const juce::String& name) const;
+
+    /** Checks every plugin's `sidechain` and returns the order to play the
+        tracks in: each one before any track it feeds, and otherwise in the
+        order they are written. Without sidechains that is simply 0, 1, 2...
+
+        Throws Failure, naming the setting, for a sidechain that names no
+        track, a name more than one track has, the plugin's own track, or
+        tracks that feed each other in a circle. */
+    std::vector<size_t> playOrder() const;
 
     /** Reads a scenario file. Paths inside it are relative to the file. */
     static Scenario load (const juce::File& file);

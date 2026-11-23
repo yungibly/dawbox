@@ -24,6 +24,9 @@ struct PluginReport
     juce::String path;
     int latencySamples = 0;
 
+    bool hasSidechainInput = false;  // whether a track could feed it at all
+    juce::String sidechain;          // the track that does; empty for none
+
     /** Each parameter the scenario set, under the name the scenario used, with
         the value the plugin shows for it: the check that "-3" was taken as
         -3 dB and not as something else. */

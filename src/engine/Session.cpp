@@ -139,14 +139,27 @@ public:
 
     void process (juce::AudioBuffer<float>& audio, int numSamples)
     {
+        if (! lines[0].empty())
+            process (audio.getWritePointer (0), audio.getWritePointer (1), numSamples);
+    }
+
+    /** `right` may be null, for a single channel. */
+    void process (float* left, float* right, int numSamples)
+    {
         const auto length = lines[0].size();
 
         if (length == 0)
             return;
 
+        float* const channels[] = { left, right };
+
         for (size_t channel = 0; channel < lines.size(); ++channel)
         {
-            auto* samples = audio.getWritePointer (static_cast<int> (channel));
+            auto* samples = channels[channel];
+
+            if (samples == nullptr)
+                continue;
+
             auto& line = lines[channel];
             auto i = index;
 
@@ -267,17 +280,61 @@ struct Lane
     }
 };
 
+/** Plain stereo in and out with nothing else connected, but for the sidechain
+    input, which is as given. The sidechain is the first input after the main one. */
+juce::AudioProcessor::BusesLayout stereoWith (const juce::AudioPluginInstance& plugin, const juce::AudioChannelSet& sidechain)
+{
+    auto layout = plugin.getBusesLayout();
+
+    for (int i = 0; i < layout.inputBuses.size(); ++i)
+        layout.inputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo()
+                                           : i == 1 ? sidechain
+                                                    : juce::AudioChannelSet::disabled();
+
+    for (int i = 0; i < layout.outputBuses.size(); ++i)
+        layout.outputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
+
+    return layout;
+}
+
 /** Asks for plain stereo in and out with nothing else connected. A plugin that
     refuses keeps the layout it came with. */
 void useStereoIfPossible (juce::AudioPluginInstance& plugin)
 {
-    auto layout = plugin.getBusesLayout();
+    plugin.setBusesLayout (stereoWith (plugin, juce::AudioChannelSet::disabled()));
+}
 
-    for (auto* buses : { &layout.inputBuses, &layout.outputBuses })
-        for (int i = 0; i < buses->size(); ++i)
-            buses->getReference (i) = i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
+bool hasSidechainInput (const juce::AudioPluginInstance& plugin)
+{
+    return plugin.getBusCount (true) > 1;
+}
 
-    plugin.setBusesLayout (layout);
+/** Switches the plugin's sidechain input on: stereo, or mono for a plugin that
+    takes no other. `setting` and `source` are for the message when it can't. */
+void connectSidechain (juce::AudioPluginInstance& plugin, const juce::String& setting, const juce::String& source)
+{
+    if (! hasSidechainInput (plugin))
+        throw Failure (setting + " is \"" + source + "\", but " + plugin.getName() + " has no sidechain input");
+
+    const auto choices = { juce::AudioChannelSet::stereo(), juce::AudioChannelSet::mono() };
+
+    for (const auto& channels : choices)
+        if (plugin.setBusesLayout (stereoWith (plugin, channels)))
+            return;
+
+    // A plugin that won't have its main input and output set to stereo keeps
+    // them as they came, as it does without a sidechain.
+    for (const auto& channels : choices)
+    {
+        auto layout = plugin.getBusesLayout();
+        layout.inputBuses.getReference (1) = channels;
+
+        if (plugin.setBusesLayout (layout))
+            return;
+    }
+
+    throw Failure (setting + " is \"" + source + "\", but " + plugin.getName()
+                   + " would not switch its sidechain input on, as stereo or as mono");
 }
 
 juce::String displayedValue (const juce::AudioProcessorParameter& parameter)
@@ -290,11 +347,19 @@ juce::String displayedValue (const juce::AudioProcessorParameter& parameter)
 class HostedPlugin
 {
 public:
-    HostedPlugin (const PluginSlot& slot, const juce::String& trackName, const SessionOptions& options,
+    /** `setting` is how the scenario names this plugin, such as
+        tracks[0].plugins[1], for messages about it. */
+    HostedPlugin (const PluginSlot& slot, const juce::String& trackName, const juce::String& setting, const SessionOptions& options,
                   juce::AudioPlayHead& playHead, double startBeat, juce::StringArray& warnings)
         : instance (loadPlugin (slot.path, options.sampleRate, options.blockSize, options.loadFromCopies))
     {
-        useStereoIfPossible (*instance);
+        report.hasSidechainInput = hasSidechainInput (*instance);
+        report.sidechain = slot.sidechain;
+
+        if (slot.sidechain.isEmpty())
+            useStereoIfPossible (*instance);
+        else
+            connectSidechain (*instance, setting + ".sidechain", slot.sidechain);
 
         // In the order a DAW reopening a session does it: the saved state
         // first, then whatever is set or automated on top of it.
@@ -347,6 +412,19 @@ public:
 
         if (numOutputs == 0)
             warnings.add (report.name + " on " + trackName + " has no audio output, so the track is silent after it.");
+
+        if (slot.sidechain.isNotEmpty())
+        {
+            // Where the sidechain's channels sit among those the plugin is
+            // handed: after the main input's, however many those are.
+            sidechainChannels = juce::jmin (2, instance->getChannelCountOfBus (true, 1));
+
+            for (int channel = 0; channel < sidechainChannels; ++channel)
+                sidechainAt[static_cast<size_t> (channel)] = instance->getChannelIndexInProcessBlockBuffer (true, 1, channel);
+
+            if (sidechainChannels == 1)
+                warnings.add (report.name + " on " + trackName + " has a mono sidechain input: " + slot.sidechain + " is summed to mono going into it.");
+        }
     }
 
     ~HostedPlugin()
@@ -358,6 +436,29 @@ public:
     juce::AudioPluginInstance& getInstance() { return *instance; }
     const PluginReport& getReport() const { return report; }
     int currentLatency() const { return instance->getLatencySamples(); }
+
+    //==========================================================================
+    // The sidechain. The track that feeds it has to arrive lined up with the
+    // plugin's own input, and either may be the later one: plugins before this
+    // one hold its input back, plugins on the feeding track hold the feed
+    // back. Whichever is early waits for the other.
+
+    /** The sound that feeds the sidechain: the feeding track's, after its
+        plugins. It is read each time this plugin plays. */
+    void feedFrom (const juce::AudioBuffer<float>& source) { feed = &source; }
+    bool isFed() const { return feed != nullptr; }
+
+    void delayFeed (int samples) { feedDelay.setLength (samples); }
+
+    void delayInput (int samples)
+    {
+        inputDelaySamples = samples;
+        inputDelay.setLength (samples);
+    }
+
+    /** How late this plugin makes the track: its own latency, and any wait
+        put on its input for the sidechain's sake. */
+    int totalDelay() const { return inputDelaySamples + report.latencySamples; }
 
     /** Moves every automated parameter to where its lane is at this beat. A
         plugin is told once per block, as it is by most hosts. */
@@ -374,6 +475,7 @@ public:
 
     void process (juce::AudioBuffer<float>& stereo, int numSamples)
     {
+        inputDelay.process (stereo, numSamples);
         scratch.clear();
 
         if (numInputs == 1)
@@ -385,6 +487,19 @@ public:
         {
             scratch.copyFrom (0, 0, stereo, 0, 0, numSamples);
             scratch.copyFrom (1, 0, stereo, 1, 0, numSamples);
+        }
+
+        if (feed != nullptr && sidechainChannels == 1)
+        {
+            scratch.addFrom (sidechainAt[0], 0, *feed, 0, 0, numSamples, 0.5f);
+            scratch.addFrom (sidechainAt[0], 0, *feed, 1, 0, numSamples, 0.5f);
+            feedDelay.process (scratch.getWritePointer (sidechainAt[0]), nullptr, numSamples);
+        }
+        else if (feed != nullptr && sidechainChannels == 2)
+        {
+            scratch.copyFrom (sidechainAt[0], 0, *feed, 0, 0, numSamples);
+            scratch.copyFrom (sidechainAt[1], 0, *feed, 1, 0, numSamples);
+            feedDelay.process (scratch.getWritePointer (sidechainAt[0]), scratch.getWritePointer (sidechainAt[1]), numSamples);
         }
 
         juce::AudioBuffer<float> block (scratch.getArrayOfWritePointers(), scratch.getNumChannels(), numSamples);
@@ -409,29 +524,29 @@ private:
     juce::MidiBuffer midi;
     int numInputs = 0;
     int numOutputs = 0;
+
+    const juce::AudioBuffer<float>* feed = nullptr;
+    int sidechainChannels = 0;
+    std::array<int, 2> sidechainAt {};
+    Delay feedDelay;
+    Delay inputDelay;
+    int inputDelaySamples = 0;
 };
 
 using PluginChain = std::vector<std::unique_ptr<HostedPlugin>>;
 
-PluginChain loadChain (const Track& track, const SessionOptions& options, juce::AudioPlayHead& playHead,
-                       double startBeat, juce::StringArray& warnings)
+/** `setting` is how the scenario names the track: tracks[0], or master. */
+PluginChain loadChain (const Track& track, const juce::String& setting, const SessionOptions& options,
+                       juce::AudioPlayHead& playHead, double startBeat, juce::StringArray& warnings)
 {
     PluginChain chain;
 
-    for (const auto& slot : track.plugins)
-        chain.push_back (std::make_unique<HostedPlugin> (slot, track.name, options, playHead, startBeat, warnings));
+    for (size_t slot = 0; slot < track.plugins.size(); ++slot)
+        chain.push_back (std::make_unique<HostedPlugin> (track.plugins[slot], track.name,
+                                                         setting + ".plugins[" + juce::String (static_cast<int> (slot)) + "]",
+                                                         options, playHead, startBeat, warnings));
 
     return chain;
-}
-
-int latencyOf (const PluginChain& chain)
-{
-    int total = 0;
-
-    for (const auto& plugin : chain)
-        total += plugin->getReport().latencySamples;
-
-    return total;
 }
 
 void runChain (PluginChain& chain, juce::AudioBuffer<float>& audio, int numSamples, double beat)
@@ -460,7 +575,42 @@ struct TrackPlayer
     PluginChain plugins;
     Delay alignment;
     Fader fader;
+
+    // What comes out of the track's plugins, before its fader. It is kept for
+    // the whole block, because this is what the track sends to a sidechain.
+    juce::AudioBuffer<float> sound;
+    int latency = 0;  // how late its plugins make it
 };
+
+/** Connects the sidechains of a chain to the tracks that feed them, and makes
+    each feed and the plugin's own input arrive together. `arriving` is how
+    late the sound already is when it reaches the chain. Returns how late it
+    is on leaving. */
+int connectSidechains (PluginChain& chain, const Track& track, const Scenario& scenario,
+                       const std::vector<std::unique_ptr<TrackPlayer>>& tracks, int arriving)
+{
+    auto lateness = arriving;
+
+    for (size_t slot = 0; slot < chain.size(); ++slot)
+    {
+        auto& plugin = *chain[slot];
+
+        if (const auto& name = track.plugins[slot].sidechain; name.isNotEmpty())
+        {
+            const auto& source = *tracks[*scenario.trackNamed (name)];
+            plugin.feedFrom (source.sound);
+
+            if (source.latency > lateness)
+                plugin.delayInput (source.latency - lateness);
+            else
+                plugin.delayFeed (lateness - source.latency);
+        }
+
+        lateness += plugin.totalDelay();
+    }
+
+    return lateness;
+}
 
 } // namespace
 
@@ -514,6 +664,7 @@ struct Session::Impl
     Timing timing;
     Transport transport;
     std::vector<std::unique_ptr<TrackPlayer>> tracks;
+    std::vector<size_t> playOrder;  // each track before any it feeds a sidechain on
     PluginChain master;
     Fader masterFader;
     int latency = 0;
@@ -539,13 +690,19 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
 {
     auto& s = *impl;
 
+    // Checks every sidechain's name before anything is loaded.
+    s.playOrder = scenario.playOrder();
+
     s.position = s.timing.toSamples (options.startBeat);
     s.positionForOthers.store (s.position);
     const auto startBeat = s.timing.toBeats (s.position);
 
-    for (const auto& track : scenario.tracks)
+    for (size_t index = 0; index < scenario.tracks.size(); ++index)
     {
+        const auto& track = scenario.tracks[index];
         auto player = std::make_unique<TrackPlayer>();
+        player->sound.setSize (2, options.blockSize);
+        player->sound.clear();
 
         for (const auto& clip : track.clips)
         {
@@ -562,7 +719,8 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
             player->clips.push_back (std::move (clipPlayer));
         }
 
-        player->plugins = loadChain (track, options, s.transport, startBeat, warnings);
+        player->plugins = loadChain (track, "tracks[" + juce::String (static_cast<int> (index)) + "]",
+                                     options, s.transport, startBeat, warnings);
 
         const auto [left, right] = levelsFor (track.gainDb, track.pan);
         player->fader.reset (left, right);
@@ -570,22 +728,29 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
         s.tracks.push_back (std::move (player));
     }
 
-    s.master = loadChain (scenario.master, options, s.transport, startBeat, warnings);
+    s.master = loadChain (scenario.master, "master", options, s.transport, startBeat, warnings);
 
     const auto masterLevel = levelsFor (scenario.master.gainDb, 0.0).first;
     s.masterFader.reset (masterLevel, masterLevel);
 
-    // Line the tracks up. A plugin that reports latency hands its sound back
-    // that many samples late, so every other track waits for the slowest one.
+    // A plugin that reports latency hands its sound back that many samples
+    // late. Work out how late each track is, in the order they play, so a
+    // track's lateness is known before anything it feeds is looked at.
+    for (const auto index : s.playOrder)
+        s.tracks[index]->latency = connectSidechains (s.tracks[index]->plugins, scenario.tracks[index], scenario, s.tracks, 0);
+
+    // Line the tracks up: every other track waits for the slowest one.
     int slowestTrack = 0;
 
     for (const auto& track : s.tracks)
-        slowestTrack = juce::jmax (slowestTrack, latencyOf (track->plugins));
+        slowestTrack = juce::jmax (slowestTrack, track->latency);
 
     for (auto& track : s.tracks)
-        track->alignment.setLength (slowestTrack - latencyOf (track->plugins));
+        track->alignment.setLength (slowestTrack - track->latency);
 
-    s.latency = slowestTrack + latencyOf (s.master);
+    // By the master every track is as late as the slowest, which is at least
+    // as late as any track that feeds a sidechain there.
+    s.latency = connectSidechains (s.master, scenario.master, scenario, s.tracks, slowestTrack);
 
     s.trackBuffer.setSize (2, options.blockSize);
     s.mix.setSize (2, options.blockSize);
@@ -617,15 +782,27 @@ int Session::process (juce::AudioBuffer<float>& output, int startSample, int num
 
     s.mix.clear (0, numSamples);
 
-    for (auto& track : s.tracks)
+    // Every track's own sound first, each before any track it feeds.
+    for (const auto index : s.playOrder)
     {
-        s.trackBuffer.clear (0, numSamples);
+        auto& track = *s.tracks[index];
+        track.sound.clear (0, numSamples);
 
         if (s.playing)
-            for (const auto& clip : track->clips)
-                clip.addTo (s.trackBuffer, s.position, numSamples);
+            for (const auto& clip : track.clips)
+                clip.addTo (track.sound, s.position, numSamples);
 
-        runChain (track->plugins, s.trackBuffer, numSamples, beat);
+        runChain (track.plugins, track.sound, numSamples, beat);
+    }
+
+    // Then the mix, in the order the tracks are written. A track's sound is
+    // left as it is, for a sidechain on the master: what is lined up and
+    // faded is a copy.
+    for (auto& track : s.tracks)
+    {
+        for (int channel = 0; channel < 2; ++channel)
+            s.trackBuffer.copyFrom (channel, 0, track->sound, channel, 0, numSamples);
+
         track->alignment.process (s.trackBuffer, numSamples);
         track->fader.addTo (s.mix, s.trackBuffer, numSamples);
     }

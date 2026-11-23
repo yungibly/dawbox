@@ -13,12 +13,15 @@ if (typeof window.__JUCE__ === 'undefined') {
   const listeners = new Map();
   const emit = (event, payload) => (listeners.get(event) ?? []).forEach((listener) => listener(payload));
 
-  const plugin = (name, label = '') => ({
+  // Ducker stands for a plugin with a sidechain input; the others have none.
+  const plugin = (name, label = '', sidechain = '') => ({
     name,
     label,
     version: '0.1.0',
     latency: 0,
     path: `/Users/me/Library/Application Support/dawbox/Plugins/${label ? `${label}/` : ''}${name}.vst3`,
+    sidechainInput: name === 'Ducker',
+    sidechain,
   });
 
   const clip = (name, at, length, loop = false) => ({ name, at, length, loop });
@@ -34,13 +37,13 @@ if (typeof window.__JUCE__ === 'undefined') {
     length: 16,
     loop: { on: true, start: 0, end: 16 },
     tracks: [
-      { name: 'Keys', gain: -3, pan: 0, clips: [clip('keys.wav', 0, 16)], plugins: [plugin('REM')] },
+      { name: 'Keys', gain: -3, pan: 0, clips: [clip('keys.wav', 0, 16)], plugins: [plugin('REM'), plugin('Ducker', '', 'Drums')] },
       { name: 'Drums', gain: 0, pan: 0.2, clips: [clip('drums.wav', 0, null, true)], plugins: [] },
       { name: 'Fill', gain: -6, pan: -0.4, clips: [clip('fill.wav', 12, 4)], plugins: [plugin('REM', 'softer-reverb'), plugin('Starter')] },
     ],
     master: { gain: 0, plugins: [] },
     pluginFolder: '/Users/me/Library/Application Support/dawbox/Plugins',
-    available: [plugin('REM'), plugin('REM', 'softer-reverb'), plugin('Starter')],
+    available: [plugin('REM'), plugin('REM', 'softer-reverb'), plugin('Starter'), plugin('Ducker')],
     warnings: [],
   };
 
@@ -49,6 +52,7 @@ if (typeof window.__JUCE__ === 'undefined') {
   let added = 0;
 
   const trackFor = (command) => (command.track === 'master' ? state.master : state.tracks[command.track]);
+  const everyPlugin = () => [...state.tracks, state.master].flatMap((track) => track.plugins);
 
   const commands = {
     play: () => (playing = true),
@@ -58,9 +62,30 @@ if (typeof window.__JUCE__ === 'undefined') {
     setTempo: (command) => (state.tempo = command.tempo),
     setGain: (command) => (trackFor(command).gain = command.gain),
     setPan: (command) => (trackFor(command).pan = command.pan),
-    renameTrack: (command) => (trackFor(command).name = command.name),
-    removeTrack: (command) => state.tracks.splice(command.track, 1),
     removePlugin: (command) => trackFor(command).plugins.splice(command.slot, 1),
+
+    // A sidechain names the track that feeds it, so it follows a rename and
+    // goes when the track does.
+    renameTrack(command) {
+      const previous = trackFor(command).name;
+      trackFor(command).name = command.name;
+      everyPlugin().forEach((each) => each.sidechain === previous && (each.sidechain = command.name));
+    },
+
+    removeTrack(command) {
+      const [removed] = state.tracks.splice(command.track, 1);
+      everyPlugin().forEach((each) => each.sidechain === removed.name && (each.sidechain = ''));
+    },
+
+    setSidechain(command) {
+      const chosen = trackFor(command).plugins[command.slot];
+      const source = command.from === undefined ? null : state.tracks[command.from];
+
+      if (!chosen.sidechainInput) throw new Error(`${chosen.name} has no sidechain input`);
+      if (source && source === trackFor(command)) throw new Error(`"${source.name}" is the track the plugin is on. A plugin can't be fed from its own track`);
+
+      chosen.sidechain = source ? source.name : '';
+    },
     save: () => (state.unsaved = false),
     reload: () => (state.unsaved = false),
 

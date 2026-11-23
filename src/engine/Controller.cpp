@@ -22,6 +22,9 @@
 //   { "do": "removeTrack", "track": 0 }
 //   { "do": "addPlugin", "track": 0, "path": "..." }
 //   { "do": "removePlugin", "track": 0, "slot": 0 }
+//   { "do": "setSidechain", "track": 0, "slot": 0, "from": 1 }
+//                                                  feeds that plugin's sidechain input from track 1;
+//                                                  without "from", from nothing
 //   { "do": "reloadPlugins" }                      loads every plugin again, picking up any rebuilt since
 //
 // Adding or removing a track or plugin, changing the tempo, and opening a file
@@ -34,6 +37,7 @@
 #include "PluginFolder.h"
 #include "PluginLoader.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace dawbox
@@ -83,6 +87,17 @@ double beatsPerBar (const Scenario& scenario)
 juce::var pair (const juce::var& first, const juce::var& second)
 {
     return juce::Array<juce::var> { first, second };
+}
+
+template <typename Visit>
+void forEachSlot (Scenario& scenario, Visit&& visit)
+{
+    for (auto& track : scenario.tracks)
+        for (auto& slot : track.plugins)
+            visit (slot);
+
+    for (auto& slot : scenario.master.plugins)
+        visit (slot);
 }
 
 } // namespace
@@ -382,7 +397,25 @@ void Controller::handle (const juce::var& command)
         if (index == -1)
             throw Failure ("The master can't be renamed");
 
-        document.tracks[static_cast<size_t> (index)].name = textOf (command, "name");
+        // Sidechains name the track that feeds them, so they follow the new
+        // name. If that leaves one naming two tracks at once, playOrder()
+        // refuses and nothing is renamed.
+        auto next = document;
+        auto& track = next.tracks[static_cast<size_t> (index)];
+        const auto previous = track.name;
+        const auto wasASource = next.trackNamed (previous) == static_cast<size_t> (index);
+
+        track.name = textOf (command, "name");
+
+        if (wasASource)
+            forEachSlot (next, [&] (PluginSlot& slot)
+            {
+                if (slot.sidechain == previous)
+                    slot.sidechain = track.name;
+            });
+
+        next.playOrder();
+        document = next;
         dirty = true;
     }
 
@@ -398,6 +431,16 @@ void Controller::handle (const juce::var& command)
 
         Track track;
         track.name = audioFile.getFileNameWithoutExtension();
+
+        // A name of its own, so a sidechain can always say which track it means.
+        const auto taken = [&next] (const juce::String& name)
+        {
+            return std::any_of (next.tracks.begin(), next.tracks.end(), [&] (const Track& other) { return other.name == name; });
+        };
+
+        for (int number = 2; taken (track.name); ++number)
+            track.name = audioFile.getFileNameWithoutExtension() + " " + juce::String (number);
+
         track.clips.push_back ({ .file = audioFile });
         next.tracks.push_back (std::move (track));
 
@@ -423,6 +466,15 @@ void Controller::handle (const juce::var& command)
             throw Failure ("The master can't be removed");
 
         auto next = withLiveStates();
+
+        // Whatever the track fed is fed by nothing now.
+        if (next.trackNamed (next.tracks[static_cast<size_t> (index)].name) == static_cast<size_t> (index))
+            forEachSlot (next, [name = next.tracks[static_cast<size_t> (index)].name] (PluginSlot& slot)
+            {
+                if (slot.sidechain == name)
+                    slot.sidechain.clear();
+            });
+
         next.tracks.erase (next.tracks.begin() + index);
         replaceSession (next, std::nullopt);
         dirty = true;
@@ -448,6 +500,32 @@ void Controller::handle (const juce::var& command)
             throw Failure ("That track has no plugin in slot " + juce::String (slot) + ", counted from 0");
 
         plugins.erase (plugins.begin() + slot);
+        replaceSession (next, std::nullopt);
+        dirty = true;
+    }
+    else if (what == "setSidechain")
+    {
+        auto next = withLiveStates();
+        auto& plugins = trackFor (next, command).plugins;
+        const auto slot = static_cast<int> (numberOf (command, "slot", 0.0, 1.0e6));
+
+        if (slot >= static_cast<int> (plugins.size()))
+            throw Failure ("That track has no plugin in slot " + juce::String (slot) + ", counted from 0");
+
+        juce::String source;
+
+        if (! command["from"].isVoid())
+        {
+            const auto from = static_cast<int> (numberOf (command, "from", 0.0, 1.0e6));
+
+            if (from >= static_cast<int> (next.tracks.size()))
+                throw Failure ("\"from\" is " + juce::String (from) + ", and there is no track " + juce::String (from) + ": this session has "
+                               + juce::String (static_cast<int> (next.tracks.size())) + ", counted from 0");
+
+            source = next.tracks[static_cast<size_t> (from)].name;
+        }
+
+        plugins[static_cast<size_t> (slot)].sidechain = source;
         replaceSession (next, std::nullopt);
         dirty = true;
     }
@@ -552,6 +630,10 @@ juce::var Controller::getState() const
             plugin->setProperty ("version", report.version);
             plugin->setProperty ("path", slot.path.getFullPathName());
             plugin->setProperty ("latency", report.latencySamples);
+
+            // Whether a track can feed it, and the name of the one that does.
+            plugin->setProperty ("sidechainInput", report.hasSidechainInput);
+            plugin->setProperty ("sidechain", slot.sidechain);
 
             // Which build this is, for one that came from dawbox's own folder.
             const auto label = slot.path.isAChildOf (folder) ? slot.path.getParentDirectory().getRelativePathFrom (folder) : juce::String();

@@ -26,6 +26,7 @@ struct PluginReport
 
     bool hasSidechainInput = false;  // whether a track could feed it at all
     juce::String sidechain;          // the track that does; empty for none
+    bool takesMidi = false;          // whether notes could go to it at all
     bool playsMidi = false;          // whether the track's notes and controllers go to it
 
     /** Each parameter the scenario set, under the name the scenario used, with
@@ -73,7 +74,8 @@ struct SessionOptions
 
     A session's tracks, clips and plugins are fixed. Changing any of them means
     building a new session from the changed scenario. What can change while it
-    plays is the transport, the loop, and each track's gain and pan.
+    plays is the transport, the loop, each track's gain and pan, and the notes
+    in its clips.
 
     Threads: process() belongs to one thread at a time (the audio thread, or a
     render loop). The methods marked "any thread" may be called while it runs.
@@ -105,9 +107,21 @@ public:
     /** Track -1 is the master, which has no pan. */
     void setGain (int track, double gainDb, double pan);
 
+    /** Holds down a key on the plugin that plays the track's notes, playing or
+        stopped, until this is called again: with another key, or with velocity
+        0 for none. It is for hearing a note while it is being written. */
+    void holdKey (int track, int number, int velocity);
+
     /** The loudest sample a track (or the master, -1) has put out since this
         was last asked. */
     float takePeak (int track);
+
+    /** Changes the notes in a track's clips. `clips` are all the track's clips,
+        the same as before in everything but their notes. While it plays, a
+        key that still has a note under way stays down, one that has none now
+        is let go, and one that has got one goes down. This waits for nothing and holds nothing up, but only one thread
+        may call it. The end of the last clip (getLastClipEnd) stays as it was. */
+    void setNotes (int track, const std::vector<Clip>& clips);
 
     //==========================================================================
     // Not while process() is running.

@@ -14,6 +14,7 @@ if (typeof window.__JUCE__ === 'undefined') {
   const emit = (event, payload) => (listeners.get(event) ?? []).forEach((listener) => listener(payload));
 
   // Ducker stands for a plugin with a sidechain input; the others have none.
+  // Synth stands for an instrument, which takes notes.
   const plugin = (name, label = '', sidechain = '') => ({
     name,
     label,
@@ -22,10 +23,30 @@ if (typeof window.__JUCE__ === 'undefined') {
     path: `/Users/me/Library/Application Support/dawbox/Plugins/${label ? `${label}/` : ''}${name}.vst3`,
     sidechainInput: name === 'Ducker',
     sidechain,
+    takesMidi: name === 'Synth',
+    mayBeInstrument: name === 'Synth',
   });
 
-  // A clip of notes is named after how many it holds.
   const clip = (name, at, length, loop = false) => ({ name, at, length, loop });
+
+  // A clip of notes is named after how many it holds. It goes round every
+  // `round` beats, if it has that, and without a length ends with its last note.
+  const note = (number, at, length, velocity = 100) => ({ note: number, at, length, velocity });
+
+  const notesClip = (at, notes, { length = null, round = null } = {}) => ({
+    name: notes.length === 0 ? 'no notes' : `${notes.length} note${notes.length === 1 ? '' : 's'}`,
+    at,
+    length: length ?? (round ? null : Math.max(0, ...notes.map((each) => each.at + each.length))),
+    loop: Boolean(round),
+    notes,
+    room: round ? Math.min(round, length ?? round) : length,
+    made: { length, round }, // to make it again with other notes; the real state has no such thing
+  });
+
+  const lead = [
+    note(57, 0, 0.5), note(60, 0.5, 0.5, 70), note(64, 1, 0.5), note(69, 1.5, 0.5, 120),
+    note(67, 2, 0.75), note(64, 2.75, 0.25, 50), note(60, 3, 0.5), note(62, 3.5, 0.5, 80),
+  ];
 
   const state = {
     file: '/Users/me/scenarios/four-bars.json',
@@ -40,12 +61,12 @@ if (typeof window.__JUCE__ === 'undefined') {
     tracks: [
       { name: 'Keys', gain: -3, pan: 0, clips: [clip('keys.wav', 0, 16)], plugins: [plugin('REM'), plugin('Ducker', '', 'Drums')] },
       { name: 'Drums', gain: 0, pan: 0.2, clips: [clip('drums.wav', 0, null, true)], plugins: [] },
-      { name: 'Lead', gain: -9, pan: 0, clips: [clip('8 notes', 0, null, true), clip('1 note', 14, 2)], plugins: [plugin('Synth')] },
+      { name: 'Lead', gain: -9, pan: 0, clips: [notesClip(0, lead, { round: 4, length: 12 }), notesClip(12, [note(57, 0, 4)])], plugins: [plugin('Synth')] },
       { name: 'Fill', gain: -6, pan: -0.4, clips: [clip('fill.wav', 12, 4)], plugins: [plugin('REM', 'softer-reverb'), plugin('Starter')] },
     ],
     master: { gain: 0, plugins: [] },
     pluginFolder: '/Users/me/Library/Application Support/dawbox/Plugins',
-    available: [plugin('REM'), plugin('REM', 'softer-reverb'), plugin('Starter'), plugin('Ducker')],
+    available: [plugin('REM'), plugin('REM', 'softer-reverb'), plugin('Starter'), plugin('Ducker'), plugin('Synth')],
     warnings: [],
   };
 
@@ -54,6 +75,37 @@ if (typeof window.__JUCE__ === 'undefined') {
   let added = 0;
 
   const trackFor = (command) => (command.track === 'master' ? state.master : state.tracks[command.track]);
+  const histories = new Map(); // by a track's clips and the place among them: its notes before each change, and each undo
+
+  function historyOf(command) {
+    const { clips } = trackFor(command);
+    if (!clips[command.clip]?.notes) throw new Error(`That track has no clip ${command.clip} of notes`);
+    if (!histories.has(clips)) histories.set(clips, new Map());
+    if (!histories.get(clips).has(command.clip)) histories.get(clips).set(command.clip, { done: [], undone: [] });
+    return histories.get(clips).get(command.clip);
+  }
+
+  function putNotes(command, notes) {
+    const { clips } = trackFor(command);
+    clips[command.clip] = notesClip(clips[command.clip].at, notes, clips[command.clip].made);
+    setLength();
+  }
+
+  function step(command, from, to) {
+    if (from.length === 0) return;
+    to.push(trackFor(command).clips[command.clip].notes);
+    putNotes(command, from.pop());
+  }
+
+  /** What an instrument starts with: middle C for the length of the loop. */
+  const heldNote = () => notesClip(state.loop.start, [note(60, 0, state.loop.end - state.loop.start)]);
+
+  /** How much there is to show: everything that plays, to the next bar. */
+  function setLength() {
+    const ends = state.tracks.flatMap((track) => track.clips.map((each) => each.at + (each.length ?? 0)));
+    state.length = Math.ceil(Math.max(state.loop.end, ...ends) / 4) * 4;
+  }
+
   const everyPlugin = () => [...state.tracks, state.master].flatMap((track) => track.plugins);
 
   const commands = {
@@ -99,8 +151,31 @@ if (typeof window.__JUCE__ === 'undefined') {
         state.loop = { on: true, start: command.start, end: command.end };
       }
 
-      state.length = Math.max(16, Math.ceil(state.loop.end / 4) * 4);
+      setLength();
     },
+
+    addTrack(command) {
+      const chosen = state.available.find((available) => available.path === command.plugin);
+      if (state.tracks.length === 0) state.loop = { on: true, start: 0, end: 32 };
+      state.tracks.push({ name: chosen.name, gain: 0, pan: 0, clips: [heldNote()], plugins: [{ ...chosen }] });
+      setLength();
+    },
+
+    addNotes: (command) => trackFor(command).clips.push(heldNote()),
+
+    setNotes(command) {
+      const history = historyOf(command);
+      const before = trackFor(command).clips[command.clip].notes;
+      if (JSON.stringify(before) === JSON.stringify(command.notes)) return;
+
+      history.undone = [];
+      history.done.push(before);
+      putNotes(command, JSON.parse(JSON.stringify(command.notes)));
+    },
+
+    undo: (command) => step(command, historyOf(command).done, historyOf(command).undone),
+    redo: (command) => step(command, historyOf(command).undone, historyOf(command).done),
+    holdKey: () => {},
 
     addPlugin(command) {
       const chosen = state.available.find((available) => available.path === command.path);
@@ -109,6 +184,7 @@ if (typeof window.__JUCE__ === 'undefined') {
 
     // What the app would do after its dialogs.
     chooseAudio: () => state.tracks.push({ name: `loop ${++added}`, gain: 0, pan: 0, clips: [clip(`loop ${added}.wav`, 0, 8)], plugins: [] }),
+    chooseInstrument: () => commands.addTrack({ plugin: plugin('Synth').path }),
     choosePlugin: (command) => trackFor(command).plugins.push(plugin('Chosen')),
     chooseSaveAs: () => (state.unsaved = false),
     chooseOpen: () => {},
@@ -116,19 +192,27 @@ if (typeof window.__JUCE__ === 'undefined') {
     showPluginFolder: () => {},
   };
 
-  const quiet = new Set(['play', 'stop', 'toggle', 'locate', 'save', 'reload', 'chooseSaveAs', 'chooseOpen', 'openEditor', 'showPluginFolder']);
+  const quiet = new Set(['play', 'stop', 'toggle', 'locate', 'save', 'reload', 'chooseSaveAs', 'chooseOpen', 'openEditor', 'showPluginFolder', 'holdKey']);
 
   function run(command) {
+    let problem = '';
+
     try {
       if (!commands[command.do]) throw new Error(`dawbox has no command called "${command.do}"`);
 
       commands[command.do](command);
       if (!quiet.has(command.do)) state.unsaved = true;
     } catch (error) {
-      emit('problem', error.message);
+      problem = error.message;
     }
 
-    emit('state', JSON.parse(JSON.stringify(state)));
+    // The answer comes a moment later, and what went wrong after it, as from the real one.
+    const answer = JSON.parse(JSON.stringify(state));
+
+    setTimeout(() => {
+      emit('state', answer);
+      if (problem) emit('problem', problem);
+    }, 5);
   }
 
   window.dawboxMock = {

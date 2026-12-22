@@ -6,8 +6,11 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace dawbox
 {
@@ -74,6 +77,13 @@ private:
     int trackIndex (const juce::var& command) const;
     void save (const juce::File& destination);
 
+    size_t notesClipIndex (const juce::var& command, int track) const;
+    void setNotes (int track, size_t clip, std::vector<Note> notes);
+
+    /** What a new clip of notes holds: middle C from the start of the loop to
+        its end, so there is something to hear at once. */
+    Clip clipToStartFrom() const;
+
     // The most samples a session is ever asked for at once. The buffer it
     // plays into is this big from the start, so it never has to change size
     // while the audio thread might be using it.
@@ -87,6 +97,15 @@ private:
     bool dirty = false;
     std::optional<std::pair<double, double>> lastLoop;  // remembered while the loop is switched off
     juce::StringArray warnings;
+
+    /** For undoing: the notes a clip had before each change to them, and those
+        it had before each undo. */
+    struct NoteHistory
+    {
+        std::vector<std::vector<Note>> done, undone;
+    };
+
+    std::map<std::pair<int, size_t>, NoteHistory> noteHistory;  // by track and clip
 
     // Which build of each plugin the session is running, to notice a rebuild.
     juce::StringArray stampsOnDisk() const;

@@ -306,29 +306,21 @@ Note toNote (const juce::var& value, const juce::String& where)
 /** Reads what a clip of notes adds to the settings every clip has. */
 void readNotes (Clip& clip, const juce::var& notes, const juce::var* loop, const Reader& reader)
 {
-    const auto& list = toList (notes, reader.path ("notes"));
-
-    if (list.isEmpty())
+    if (toList (notes, reader.path ("notes")).isEmpty())
         throw Failure (reader.path ("notes") + " needs at least one note, written { \"note\": \"C3\" }");
 
-    for (int i = 0; i < list.size(); ++i)
-        clip.notes.push_back (toNote (list.getReference (i), indexed (reader.path ("notes"), i)));
+    if (loop != nullptr)
+    {
+        // An audio file has a length to go round. Notes have none, and guessing
+        // one (to the last note's end, to the next bar) would often be wrong.
+        if (loop->isBool())
+            throw Failure (reader.path ("loop") + " must be a number for a clip of notes: how many beats of it go round, such as 4");
 
-    if (loop == nullptr)
-        return;
+        clip.loop = true;
+        clip.loopBeats = toLength (*loop, reader.path ("loop"));
+    }
 
-    // An audio file has a length to go round. Notes have none, and guessing
-    // one (to the last note's end, to the next bar) would often be wrong.
-    if (loop->isBool())
-        throw Failure (reader.path ("loop") + " must be a number for a clip of notes: how many beats of it go round, such as 4");
-
-    clip.loop = true;
-    clip.loopBeats = toLength (*loop, reader.path ("loop"));
-
-    for (size_t i = 0; i < clip.notes.size(); ++i)
-        if (clip.notes[i].at >= clip.loopBeats)
-            throw Failure (indexed (reader.path ("notes"), static_cast<int> (i)) + ".at is " + juce::String (clip.notes[i].at)
-                           + ", but the clip goes round every " + juce::String (clip.loopBeats) + " beats, so it would never play");
+    clip.readNotes (notes, reader.path ("notes"));
 }
 
 Clip toClip (const juce::var& value, const juce::String& where, const juce::File& base)
@@ -457,6 +449,23 @@ double Clip::notesEnd() const
         end = juce::jmax (end, note.at + note.length);
 
     return end;
+}
+
+void Clip::readNotes (const juce::var& list, const juce::String& where)
+{
+    std::vector<Note> read;
+
+    for (const auto& note : toList (list, where))
+    {
+        const auto noteWhere = indexed (where, static_cast<int> (read.size()));
+        read.push_back (toNote (note, noteWhere));
+
+        if (loop && read.back().at >= loopBeats)
+            throw Failure (noteWhere + ".at is " + juce::String (read.back().at) + ", but the clip goes round every "
+                           + juce::String (loopBeats) + " beats, so it would never play");
+    }
+
+    notes = std::move (read);
 }
 
 //==============================================================================
@@ -880,7 +889,8 @@ juce::String Scenario::toJson (const juce::File& baseDirectory) const
         juce::Array<juce::var> clipList;
 
         for (const auto& clip : track.clips)
-            clipList.add (toVar (clip, baseDirectory));
+            if (! clip.hasNotes() || ! clip.notes.empty())
+                clipList.add (toVar (clip, baseDirectory));
 
         if (! clipList.isEmpty())
             object->setProperty ("clips", clipList);

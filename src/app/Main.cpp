@@ -15,6 +15,8 @@
 //   DAWBOX_SELFTEST=editor                             the same as 1, but also opens the first plugin's editor window
 //   DAWBOX_SELFTEST=reload                             the same as editor, then gives that plugin's file a new date, as a
 //                                                      rebuild would, and reports whether dawbox switched to it
+//   DAWBOX_SELFTEST=notes                              the same as 1, but first opens the first clip of notes on the page, adds a
+//                                                      note to it there, and reports whether the session has it
 
 #include <engine/Controller.h>
 #include <engine/PluginFolder.h>
@@ -360,7 +362,26 @@ private:
         if (mode == "reload")
             juce::Timer::callAfterDelay (1500, [this] { pretendFirstPluginWasRebuilt(); });
 
+        if (mode == "notes")
+        {
+            notesBefore = countNotes();
+            page->evaluateJavascript ("window.dawboxSelfTestAddNote ()");
+        }
+
         juce::Timer::callAfterDelay (mode == "reload" ? 5000 : mode == "editor" ? 2500 : 600, [this] { reportWhatThePageDrew(); });
+    }
+
+    /** How many notes there are in the session, in all its clips. */
+    int countNotes() const
+    {
+        const auto state = controller.getState();
+        int count = 0;
+
+        for (const auto& track : *state["tracks"].getArray())
+            for (const auto& clip : *track["clips"].getArray())
+                count += clip["notes"].size();
+
+        return count;
     }
 
     /** For DAWBOX_SELFTEST=reload. A rebuild shows up as a plugin file with a
@@ -442,6 +463,11 @@ private:
                 choose ("Choose a plugin", "*.vst3", false, [this, track = fromPage["track"]] (const juce::File& chosen)
                 {
                     run (command ("addPlugin", { { "track", track }, { "path", chosen.getFullPathName() } }));
+                });
+            else if (what == "chooseInstrument")
+                choose ("Choose an instrument", "*.vst3", false, [this] (const juce::File& chosen)
+                {
+                    run (command ("addTrack", { { "plugin", chosen.getFullPathName() } }));
                 });
             else if (what == "openEditor")
                 showEditor (fromPage["track"].toString() == "master" ? -1 : static_cast<int> (fromPage["track"]),
@@ -548,6 +574,13 @@ private:
             selfTestFailed = reloads != 1 || ! cameBack;
         }
 
+        if (environment ("DAWBOX_SELFTEST") == "notes")
+        {
+            const auto notesNow = countNotes();
+            std::cout << "[selftest] notes: " << notesBefore << " before one was added on the page, " << notesNow << " after" << std::endl;
+            selfTestFailed = notesNow != notesBefore + 1;
+        }
+
         if (problem.isNotEmpty())
             std::cout << "[selftest] problem: " << problem << std::endl;
 
@@ -591,6 +624,7 @@ private:
     bool selfTest = false;
     bool selfTestFailed = false;
     juce::Point<int> editorWasAt;
+    int notesBefore = 0;
 };
 
 } // namespace

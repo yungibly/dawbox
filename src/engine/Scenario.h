@@ -57,20 +57,33 @@ struct Note
     double at = 0.0;
     double length = 1.0;  // in beats
     int velocity = 100;   // 1 to 127
+
+    bool operator== (const Note& other) const
+    {
+        return number == other.number && velocity == other.velocity && juce::exactlyEqual (at, other.at) && juce::exactlyEqual (length, other.length);
+    }
 };
 
 /** Something placed on the timeline: an audio file, or notes for the track's
     plugin to play. One or the other. */
 struct Clip
 {
-    juce::File file;               // empty for a clip of notes
-    std::vector<Note> notes;       // empty for a clip of audio
+    juce::File file;               // none for a clip of notes
+    std::vector<Note> notes;       // none for a clip of audio, or for one of notes that has been emptied
     double at = 0.0;               // where it starts, in beats
     std::optional<double> length;  // in beats; without it, to the end of the file or of the last note (or for ever, when looped)
     bool loop = false;             // repeat for the whole length: a file end to end, notes every loopBeats
     double loopBeats = 0.0;        // how many beats of a clip of notes go round, when it is looped
 
-    bool hasNotes() const { return ! notes.empty(); }
+    /** Whether it is a clip of notes, though it may have none in it just now.
+        One without any is not written out: a scenario has no use for it. */
+    bool hasNotes() const { return file == juce::File(); }
+
+    /** Takes its notes from a list written as a scenario writes them. `where`
+        is what the list is called in messages. Throws Failure for a mistake in
+        a note, and for one that would never play because it starts after the
+        clip has gone round (so set `loop` first). */
+    void readNotes (const juce::var& list, const juce::String& where);
 
     /** Where the last of its notes ends, in beats from its own start. */
     double notesEnd() const;

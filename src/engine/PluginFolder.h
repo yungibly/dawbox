@@ -24,6 +24,11 @@ struct InstalledPlugin
     juce::String name;
     juce::String label;  // empty for the unlabelled build
     juce::File path;
+
+    /** Whether it is an instrument, as the VST3 says of itself in its
+        moduleinfo.json: nothing is loaded to find out. True for one that
+        doesn't say. */
+    bool mayBeInstrument = true;
 };
 
 /** Everything in the plugin folder, by name and then label. */

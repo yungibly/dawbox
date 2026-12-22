@@ -111,7 +111,7 @@ set_target_properties(dawbox_app PROPERTIES
 file(GLOB_RECURSE DAWBOX_ICON_FILES "${CMAKE_SOURCE_DIR}/src/app/icon/AppIcon.icon/*")
 set_property(TARGET dawbox_app APPEND PROPERTY LINK_DEPENDS ${DAWBOX_ICON_FILES})
 
-# The page is three small files, embedded as they are: no bundler, no build step.
+# The page is a few small files, embedded as they are: no bundler, no build step.
 juce_add_binary_data(dawbox_ui
     HEADER_NAME "UiData.h"
     NAMESPACE UiData
@@ -119,6 +119,7 @@ juce_add_binary_data(dawbox_ui
         src/app/ui/index.html
         src/app/ui/style.css
         src/app/ui/app.js
+        src/app/ui/notes.js
         src/app/ui/mock.js)
 
 target_sources(dawbox_app PRIVATE src/app/Main.cpp ${DAWBOX_ENGINE_SOURCES})

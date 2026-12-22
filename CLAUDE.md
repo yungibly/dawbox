@@ -56,9 +56,12 @@ owns the engine, the architecture and correctness.
   `DAWBOX_SELFTEST=reload` opens that editor, then gives the plugin's file a
   new date, as a rebuild would, and reports whether dawbox switched to it and
   put the editor back. Run that one on a scratch copy of a plugin in `out/`.
+  `DAWBOX_SELFTEST=notes` opens the first clip of notes in the page, adds a
+  note to it, and reports whether the session has it.
   On Linux the program is `build/dev/app.noindex/dawbox`, and on a machine
-  with no screen it needs `xvfb-run -a` in front. Only `1` and `editor` have
-  been run there; `reload` looks for the Mac's kind of plugin bundle.
+  with no screen it needs `xvfb-run -a` in front. Only `1`, `editor` and
+  `notes` have been run there; `reload` looks for the Mac's kind of plugin
+  bundle.
 - Never start playback in the real window from an agent session unless the
   user asks: it comes out of their speakers. The self-tests never play.
 
@@ -91,7 +94,9 @@ opened and leave it for a session on the Mac.
   no framework, no build step: keep it that way.
 - A session's tracks, clips and plugins are fixed. A change to any of them
   builds a new session from the changed scenario and swaps it in, carrying
-  each plugin's state across.
+  each plugin's state across. The exception is the notes in a clip, which are
+  changed in the session that is playing (`Session::setNotes`), so that
+  writing them never interrupts it.
 - All positions are whole samples inside the engine. Beats are converted once,
   by `Timing` in `Session.cpp`, so every part agrees where a beat falls.
 - Errors the user can fix are thrown as `dawbox::Failure` with the full

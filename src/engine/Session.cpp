@@ -220,10 +220,25 @@ public:
         for (auto& controller : controllers)
             controller.addTo (events, from, to, jumped);
 
+        // A note already under way here is played from here. Without this a
+        // long one would be silent until playback next came by its start.
+        if (jumped)
+        {
+            findNotesUnderWay (from, timing);
+
+            for (const auto& press : underWay)
+                if (press.start != nowhere)
+                    goDown (press.number, press.velocity, press.end, 0);
+        }
+
         starting.clear();
 
-        for (const auto& clip : clips)
-            findNotesStarting (clip, from, to, timing);
+        for (const auto& placed : clips)
+            forEachNote (placed, from, to, timing, [&] (const Press& press)
+            {
+                if (press.start >= from && press.start < to)
+                    starting.push_back (press);
+            });
 
         // By when they start, and then by the note, so that what a plugin is
         // sent never depends on the order notes are written in.
@@ -241,9 +256,7 @@ public:
             if (isHeld (press.number))
                 letGo (press.number, press.start - from);
 
-            events.addEvent (juce::MidiMessage::noteOn (1, press.number, static_cast<juce::uint8> (press.velocity)),
-                             static_cast<int> (press.start - from));
-            upAt[static_cast<size_t> (press.number)] = press.end;
+            goDown (press.number, press.velocity, press.end, press.start - from);
         }
 
         letGoOfKeysDue (to - 1, from);
@@ -278,13 +291,13 @@ private:
         Position end = forever;
     };
 
-    /** A key going down in the block being worked out, and when it comes up. */
+    /** A note as it is played: its key going down, and when that comes up. */
     struct Press
     {
-        Position start;
-        Position end;
-        int number;
-        int velocity;
+        Position start = nowhere;
+        Position end = nowhere;
+        int number = 0;
+        int velocity = 0;
     };
 
     struct DrawnController
@@ -342,15 +355,18 @@ private:
     };
 
     //==========================================================================
-    void findNotesStarting (const NoteClip& placed, Position from, Position to, const Timing& timing)
+    /** Calls visit (press) for every note that starts in [from, to), and for
+        some that don't: those of the times round a looped clip that come near. */
+    template <typename Visit>
+    static void forEachNote (const NoteClip& placed, Position from, Position to, const Timing& timing, Visit&& visit)
     {
         const auto& clip = placed.clip;
         double firstPass = 0.0, lastPass = 0.0;
 
         if (clip.loop)
         {
-            // The times round that reach into this block, and one more on each
-            // side, where rounding to whole samples can move a note over.
+            // The times round that reach into this stretch, and one more on
+            // each side, where rounding to whole samples can move a note over.
             const auto passAt = [&] (Position time) { return std::floor ((timing.toBeats (time) - clip.at) / clip.loopBeats); };
             firstPass = juce::jmax (0.0, passAt (from) - 1.0);
             lastPass = passAt (to) + 1.0;
@@ -365,16 +381,43 @@ private:
             {
                 const auto start = timing.toSamples (passStart + note.at);
 
-                if (start < from || start >= to || start >= placed.end)
+                if (start >= placed.end)
                     continue;
 
                 const auto end = std::min ({ timing.toSamples (passStart + note.at + note.length), passEnd, placed.end });
-                starting.push_back ({ start, std::max (end, start + 1), note.number, note.velocity });
+                visit (Press { start, std::max (end, start + 1), note.number, note.velocity });
             }
         }
     }
 
+    /** Finds, for each key, the note under way at `time`: started before it,
+        and not over by then. When several have started on one key it is the
+        last of them, which ended the others. */
+    void findNotesUnderWay (Position time, const Timing& timing)
+    {
+        underWay.fill ({});
+
+        for (const auto& placed : clips)
+            forEachNote (placed, time, time, timing, [&] (const Press& press)
+            {
+                auto& key = underWay[static_cast<size_t> (press.number)];
+
+                if (press.start < time && std::tie (press.start, press.velocity) >= std::tie (key.start, key.velocity))
+                    key = press;
+            });
+
+        for (auto& key : underWay)
+            if (key.end <= time)
+                key = {};
+    }
+
     bool isHeld (int number) const { return upAt[static_cast<size_t> (number)] != notHeld; }
+
+    void goDown (int number, int velocity, Position end, Position offset)
+    {
+        events.addEvent (juce::MidiMessage::noteOn (1, number, static_cast<juce::uint8> (velocity)), static_cast<int> (offset));
+        upAt[static_cast<size_t> (number)] = end;
+    }
 
     void letGo (int number, Position offset)
     {
@@ -402,6 +445,7 @@ private:
 
     juce::MidiBuffer events;
     std::vector<Press> starting;
+    std::array<Press, 128> underWay;  // for each key, the note found under way after a jump
     std::array<Position, 128> upAt;  // for each key, when it comes up
     Position expected = nowhere;     // where the next block starts, if nothing jumps
 };

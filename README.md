@@ -254,8 +254,11 @@ And each note:
   key again would. Notes that end on a sample are let go before others start
   there.
 - Whatever is still held is let go where the loop jumps back to its start, and
-  where the transport stops. A note that starts before `render.from`, or before
-  the start of the loop once it has gone round, is not played.
+  where the transport stops.
+- A note that is under way where playback starts is played from there to its
+  end, as in Logic and Ableton Live. That goes for `render.from`, for wherever
+  the playhead is moved to in the window, and for the start of the loop each
+  time playback jumps back to it.
 - An instrument with no audio input replaces whatever sound comes before it on
   its track. The report's `warnings` say so if there is any.
 

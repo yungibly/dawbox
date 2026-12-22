@@ -46,24 +46,58 @@
       <div id="tracks"></div>
 
       <div class="row" id="add-row">
-        <div class="strip"><button id="addAudio">+ Add audio</button></div>
+        <div class="strip"><button id="addAudio">+ Add audio</button> <button id="addInstrument">+ Add instrument</button></div>
         <div class="lane" id="empty-hint"></div>
       </div>
 
       <!-- Drawn over the lanes: the loop's stretch and the playhead. -->
       <div id="overlay">
-        <div id="loop-shade"></div>
-        <div id="playhead"></div>
+        <div class="loop-shade" id="loop-shade"></div>
+        <div class="playhead" id="playhead"></div>
       </div>
       </div>
     </main>
+
+    <!-- The piano roll, for the clip of notes that is open. What is on its left
+         stays there while the rest scrolls sideways under it. -->
+    <section id="notes" hidden>
+      <div id="notes-content">
+        <div id="notes-side">
+          <div id="notes-controls">
+            <div class="title">
+              <span class="track-name" id="notes-name"></span>
+              <span id="notes-count"></span>
+              <button class="x" id="notes-close" title="Close (Esc)">&times;</button>
+            </div>
+            <div class="faders" id="velocity"></div>
+            <div id="grid"></div>
+            <p>Click to add a note. Drag it to move it, or drag its end. Double-click it, or press Delete, to remove it.</p>
+            <p>Drag over empty space, or Shift-click, to select several. Cmd-Z undoes. Pinch or Cmd-scroll to zoom.</p>
+          </div>
+          <div id="keys"></div>
+        </div>
+        <div id="roll">
+          <div id="roll-ruler" title="Click to move the playhead"></div>
+          <div id="roll-area">
+            <div id="roll-lines"></div>
+            <div class="loop-shade" id="roll-loop"></div>
+            <div class="outside" id="roll-before"></div>
+            <div class="outside" id="roll-after"></div>
+            <div id="roll-notes"></div>
+            <div id="roll-box" hidden></div>
+          </div>
+          <div class="playhead" id="roll-playhead"></div>
+        </div>
+      </div>
+    </section>
 
     <footer class="row" id="master"></footer>
 
     <div id="status"></div>
     <div id="menu" hidden></div>
 
-    <script src="mock.js"></script>
-    <script src="app.js"></script>
+    <script charset="utf-8" src="mock.js"></script>
+    <script charset="utf-8" src="notes.js"></script>
+    <script charset="utf-8" src="app.js"></script>
   </body>
 </html>

@@ -19,6 +19,7 @@
 //   { "do": "setPan", "track": 0, "pan": -0.5 }    -1 left .. 1 right
 //   { "do": "renameTrack", "track": 0, "name": "Keys" }
 //   { "do": "addTrack", "file": "..." }            a new track playing this audio file
+//   { "do": "addTrack", "plugin": "..." }          a new track for this instrument, with a clip of notes as addNotes adds
 //   { "do": "removeTrack", "track": 0 }
 //   { "do": "addPlugin", "track": 0, "path": "..." }
 //   { "do": "removePlugin", "track": 0, "slot": 0 }
@@ -27,10 +28,21 @@
 //                                                  without "from", from nothing
 //   { "do": "reloadPlugins" }                      loads every plugin again, picking up any rebuilt since
 //
-// Adding or removing a track or plugin, changing the tempo, and opening a file
-// all replace the running session with a new one built from the changed
-// scenario. Each plugin's state is carried across, so nothing is lost but
-// whatever was still ringing.
+//   { "do": "addNotes", "track": 0 }               a new clip of notes on that track: middle C, held for the length of the loop
+//   { "do": "setNotes", "track": 0, "clip": 0, "notes": [ ... ] }
+//                                                  the notes that clip has from now on, all of them, written as a scenario
+//                                                  writes them; none is allowed, though such a clip is not saved
+//   { "do": "undo", "track": 0, "clip": 0 }        takes back the last setNotes on that clip, if there is one to take back
+//   { "do": "redo", "track": 0, "clip": 0 }        and does it again
+//   { "do": "holdKey", "track": 0, "note": 60, "velocity": 100 }
+//                                                  holds that key down on the track's instrument, playing or stopped, until
+//                                                  the next holdKey; without "note", none
+//
+// Adding or removing a track, a clip or a plugin, changing the tempo, and
+// opening a file all replace the running session with a new one built from the
+// changed scenario. Each plugin's state is carried across, so nothing is lost
+// but whatever was still ringing. Changing the notes in a clip is not one of
+// these: the session, its plugins and their windows stay, and it plays on.
 
 #include "Controller.h"
 
@@ -87,6 +99,25 @@ double beatsPerBar (const Scenario& scenario)
 juce::var pair (const juce::var& first, const juce::var& second)
 {
     return juce::Array<juce::var> { first, second };
+}
+
+/** Notes in the form a scenario writes them, but with nothing left out, and
+    numbers for names. */
+juce::var describeNotes (const std::vector<Note>& notes)
+{
+    juce::Array<juce::var> list;
+
+    for (const auto& note : notes)
+    {
+        auto* object = new juce::DynamicObject();
+        object->setProperty ("note", note.number);
+        object->setProperty ("at", note.at);
+        object->setProperty ("length", note.length);
+        object->setProperty ("velocity", note.velocity);
+        list.add (object);
+    }
+
+    return list;
 }
 
 template <typename Visit>
@@ -312,6 +343,45 @@ Track& Controller::trackFor (Scenario& scenario, const juce::var& command) const
     return index == -1 ? scenario.master : scenario.tracks[static_cast<size_t> (index)];
 }
 
+size_t Controller::notesClipIndex (const juce::var& command, int track) const
+{
+    if (track == -1)
+        throw Failure ("The master has no clips");
+
+    const auto& clips = document.tracks[static_cast<size_t> (track)].clips;
+    const auto index = static_cast<size_t> (numberOf (command, "clip", 0.0, 1.0e6));
+
+    if (index >= clips.size())
+        throw Failure ("That track has no clip " + juce::String (static_cast<int> (index)) + ", counted from 0");
+
+    if (! clips[index].hasNotes())
+        throw Failure ("Clip " + juce::String (static_cast<int> (index)) + " on that track is audio, not notes");
+
+    return index;
+}
+
+void Controller::setNotes (int track, size_t clip, std::vector<Note> notes)
+{
+    auto& clips = document.tracks[static_cast<size_t> (track)].clips;
+    clips[clip].notes = std::move (notes);
+    session->setNotes (track, clips);
+    dirty = true;
+}
+
+Clip Controller::clipToStartFrom() const
+{
+    const auto range = document.loop.has_value() ? *document.loop
+                                                 : lastLoop.value_or (std::pair { 0.0, 8.0 * beatsPerBar (document) });
+
+    Note note;
+    note.length = range.second - range.first;
+
+    Clip clip;
+    clip.notes = { note };
+    clip.at = range.first;
+    return clip;
+}
+
 void Controller::handle (const juce::var& command)
 {
     const auto what = nameOf (command);
@@ -423,14 +493,12 @@ void Controller::handle (const juce::var& command)
     // Tracks and plugins: each builds a new session from the changed scenario.
     else if (what == "addTrack")
     {
-        const auto audioFile = fileOf (command, "file");
-        juce::StringArray ignored;
-        const auto audio = cache.get (audioFile, options.sampleRate, ignored);
-
+        const auto isInstrument = ! command["plugin"].isVoid();
+        const auto source = fileOf (command, isInstrument ? "plugin" : "file");
         auto next = withLiveStates();
 
         Track track;
-        track.name = audioFile.getFileNameWithoutExtension();
+        track.name = source.getFileNameWithoutExtension();
 
         // A name of its own, so a sidechain can always say which track it means.
         const auto taken = [&next] (const juce::String& name)
@@ -439,21 +507,36 @@ void Controller::handle (const juce::var& command)
         };
 
         for (int number = 2; taken (track.name); ++number)
-            track.name = audioFile.getFileNameWithoutExtension() + " " + juce::String (number);
+            track.name = source.getFileNameWithoutExtension() + " " + juce::String (number);
 
-        track.clips.push_back ({ .file = audioFile });
-        next.tracks.push_back (std::move (track));
+        // The first track in an empty session sets the loop to the length of
+        // what is on it, so pressing play goes round it.
+        const auto setsLoop = next.tracks.empty() && ! next.loop.has_value() && ! lastLoop.has_value();
 
-        // The first audio in an empty session sets the loop to its own length,
-        // so pressing play goes round it. Whole beats when the file is close
-        // to them, which it is when the tempo matches.
-        if (next.tracks.size() == 1 && ! next.loop.has_value() && ! lastLoop.has_value())
+        if (isInstrument)
         {
+            track.clips.push_back (clipToStartFrom());
+            track.plugins.push_back ({ .path = source });
+
+            if (setsLoop)
+                next.loop = std::pair { track.clips[0].at, track.clips[0].at + track.clips[0].notesEnd() };
+        }
+        else
+        {
+            juce::StringArray ignored;
+            const auto audio = cache.get (source, options.sampleRate, ignored);
+            track.clips.push_back ({ .file = source });
+
+            // Whole beats when the file is close to them, which it is when the
+            // tempo matches.
             const auto beats = audio->getNumSamples() / (options.sampleRate * 60.0 / next.tempo);
             const auto whole = std::round (beats);
-            next.loop = std::pair { 0.0, whole >= 1.0 && std::abs (beats - whole) < 0.02 ? whole : beats };
+
+            if (setsLoop)
+                next.loop = std::pair { 0.0, whole >= 1.0 && std::abs (beats - whole) < 0.02 ? whole : beats };
         }
 
+        next.tracks.push_back (std::move (track));
         replaceSession (next, std::nullopt);
         lastLoop = document.loop.has_value() ? document.loop : lastLoop;
         dirty = true;
@@ -478,6 +561,15 @@ void Controller::handle (const juce::var& command)
         next.tracks.erase (next.tracks.begin() + index);
         replaceSession (next, std::nullopt);
         dirty = true;
+
+        // The tracks after it have moved up one.
+        std::map<std::pair<int, size_t>, NoteHistory> kept;
+
+        for (auto& [place, history] : noteHistory)
+            if (place.first != index)
+                kept[{ place.first - (place.first > index ? 1 : 0), place.second }] = std::move (history);
+
+        noteHistory = std::move (kept);
     }
     else if (what == "addPlugin")
     {
@@ -531,12 +623,72 @@ void Controller::handle (const juce::var& command)
     }
 
     //==========================================================================
+    // Notes
+    else if (what == "addNotes")
+    {
+        auto next = withLiveStates();
+
+        if (trackIndex (command) == -1)
+            throw Failure ("The master has no clips");
+
+        trackFor (next, command).clips.push_back (clipToStartFrom());
+        replaceSession (next, std::nullopt);
+        dirty = true;
+    }
+    else if (what == "setNotes")
+    {
+        const auto track = trackIndex (command);
+        const auto index = notesClipIndex (command, track);
+        const auto& current = document.tracks[static_cast<size_t> (track)].clips[index];
+
+        auto changed = current;
+        changed.readNotes (command["notes"], "notes");
+
+        if (changed.notes == current.notes)
+            return;
+
+        auto& history = noteHistory[{ track, index }];
+        history.undone.clear();
+        history.done.push_back (current.notes);
+        setNotes (track, index, std::move (changed.notes));
+    }
+    else if (what == "undo" || what == "redo")
+    {
+        const auto track = trackIndex (command);
+        const auto index = notesClipIndex (command, track);
+        auto& history = noteHistory[{ track, index }];
+        auto& from = what == "undo" ? history.done : history.undone;
+        auto& to = what == "undo" ? history.undone : history.done;
+
+        if (from.empty())
+            return;
+
+        to.push_back (document.tracks[static_cast<size_t> (track)].clips[index].notes);
+        setNotes (track, index, std::move (from.back()));
+        from.pop_back();
+    }
+    else if (what == "holdKey")
+    {
+        const auto track = trackIndex (command);
+
+        if (track == -1)
+            throw Failure ("The master has no instrument");
+
+        if (command["note"].isVoid())
+            session->holdKey (track, 0, 0);
+        else
+            session->holdKey (track, static_cast<int> (numberOf (command, "note", 0.0, 127.0)),
+                              static_cast<int> (numberOf (command, "velocity", 1.0, 127.0)));
+    }
+
+    //==========================================================================
     // Files
     else if (what == "new")
     {
         replaceSession (Scenario{}, 0.0);
         file = juce::File();
         lastLoop.reset();
+        noteHistory.clear();
         dirty = false;
     }
     else if (what == "open" || what == "reload")
@@ -549,6 +701,7 @@ void Controller::handle (const juce::var& command)
         replaceSession (Scenario::load (source), 0.0);
         file = source;
         lastLoop = document.loop;
+        noteHistory.clear();
         dirty = false;
     }
     else if (what == "save")
@@ -630,6 +783,7 @@ juce::var Controller::getState() const
             plugin->setProperty ("version", report.version);
             plugin->setProperty ("path", slot.path.getFullPathName());
             plugin->setProperty ("latency", report.latencySamples);
+            plugin->setProperty ("takesMidi", report.takesMidi);
 
             // Whether a track can feed it, and the name of the one that does.
             plugin->setProperty ("sidechainInput", report.hasSidechainInput);
@@ -670,12 +824,26 @@ juce::var Controller::getState() const
             if (length.has_value())
                 lastClipEnd = juce::jmax (lastClipEnd, clip.at + *length);
 
+            const auto numNotes = static_cast<int> (clip.notes.size());
+
             auto* object = new juce::DynamicObject();
-            object->setProperty ("name", clip.hasNotes() ? juce::String (clip.notes.size()) + (clip.notes.size() == 1 ? " note" : " notes")
-                                                         : clip.file.getFileName());
+            object->setProperty ("name", ! clip.hasNotes() ? clip.file.getFileName()
+                                       : numNotes == 0     ? juce::String ("no notes")
+                                                           : juce::String (numNotes) + (numNotes == 1 ? " note" : " notes"));
             object->setProperty ("at", clip.at);
             object->setProperty ("length", length.has_value() ? juce::var (*length) : juce::var());
             object->setProperty ("loop", clip.loop);
+
+            // Only a clip of notes has these: the notes, and how far into the
+            // clip one can be put and still be played, if there is a limit.
+            if (clip.hasNotes())
+            {
+                object->setProperty ("notes", describeNotes (clip.notes));
+                object->setProperty ("room", clip.loop               ? juce::var (juce::jmin (clip.loopBeats, clip.length.value_or (clip.loopBeats)))
+                                           : clip.length.has_value() ? juce::var (*clip.length)
+                                                                     : juce::var());
+            }
+
             clips.add (object);
         }
 
@@ -710,6 +878,7 @@ juce::var Controller::getState() const
         object->setProperty ("name", plugin.name);
         object->setProperty ("label", plugin.label);
         object->setProperty ("path", plugin.path.getFullPathName());
+        object->setProperty ("mayBeInstrument", plugin.mayBeInstrument);
         available.add (object);
     }
 

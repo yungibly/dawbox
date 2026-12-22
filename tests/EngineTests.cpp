@@ -16,10 +16,12 @@
 
 #include <juce_events/juce_events.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <thread>
 
 namespace
 {
@@ -200,6 +202,9 @@ public:
         liveChanges();
         liveSidechains();
         liveNotes();
+        liveNoteChanges();
+        liveKeys();
+        liveNewNotes();
         rebuiltPlugins();
         copiesLoadedFrom();
         savingAndReopening();
@@ -1879,6 +1884,403 @@ public:
         }
     }
 
+    //==========================================================================
+    // Writing notes in a session that is open.
+
+    const juce::String longC = R"({ "note": 60, "length": 4 })";
+
+    /** Opens a session of one clip with these notes, going round four beats,
+        through ProbeSynth, which counts the messages it is sent. */
+    juce::var openingNotes (const juce::String& notes, const juce::String& clipRest = {}) const
+    {
+        return opening ("writing.json", R"({ "loop": [0, 4], "tracks": [ )" + synthTrack ("{ " + clipRest + R"( "notes": [ )" + notes + " ] }", R"("report": "messages")") + " ] }");
+    }
+
+    juce::var settingNotes (const juce::String& notes, int track = 0, int clip = 0) const
+    {
+        return command (R"({ "do": "setNotes", "track": )" + juce::String (track) + R"(, "clip": )" + juce::String (clip) + R"(, "notes": [ )" + notes + " ] }");
+    }
+
+    /** A clip's notes as the state reports them. */
+    static juce::String notesOf (const dawbox::Controller& controller, int track = 0, int clip = 0)
+    {
+        juce::StringArray notes;
+
+        if (const auto state = controller.getState(); const auto* list = state["tracks"][track]["clips"][clip]["notes"].getArray())
+            for (const auto& note : *list)
+                notes.add (juce::String (static_cast<int> (note["note"])) + " at " + juce::String (static_cast<double> (note["at"]))
+                           + " for " + juce::String (static_cast<double> (note["length"])) + " v" + juce::String (static_cast<int> (note["velocity"])));
+
+        return notes.joinIntoString (", ");
+    }
+
+    /** Plays the next 4096 samples and checks that these notes are held all through them, and what was sent. */
+    void expectHeldNow (dawbox::Controller& controller, int sum, const std::map<int, int>& messages, const juce::String& what)
+    {
+        const auto played = pump (controller, 4096, 441);
+        expectSamples (played, 0, 0, 4096, [=] (int) { return sum; }, 0.0f, what);
+        expectCounts (played, 1, messages, what + ": the messages");
+    }
+
+    void liveNoteChanges()
+    {
+        beginTest ("Live: notes changed while they play: what is still there is held on, what is gone is let go, what is new under the playhead starts");
+        {
+            dawbox::Controller controller;
+            controller.handle (openingNotes (longC));
+            controller.handle (command (R"({ "do": "play" })"));
+            expectHeldNow (controller, 60, { { 0, 1 } }, "one note");
+
+            int timesPluginsChanged = 0;
+            controller.onPluginsWillChange = [&] { ++timesPluginsChanged; };
+
+            controller.handle (settingNotes (longC + R"(, { "note": 64, "length": 4 }, { "note": 67, "length": 4 })"));
+            expectHeldNow (controller, 60 + 64 + 67, { { 0, 2 } }, "a chord written over it, the first note not touched");
+
+            controller.handle (settingNotes (longC + R"(, { "note": 65, "length": 4 }, { "note": 67, "length": 4 })"));
+            expectHeldNow (controller, 60 + 65 + 67, { { 0, 2 } }, "one moved up, and the others not touched");
+
+            controller.handle (settingNotes (longC + R"(, { "note": 65, "length": 3 }, { "note": 67, "at": 0.1, "length": 2, "velocity": 1 })"));
+            expectHeldNow (controller, 60 + 65 + 67, {}, "new ends, a new start and a new velocity for notes that stay under way: nothing is sent");
+
+            controller.handle (settingNotes (longC + R"(, { "note": 65, "at": 2 }, { "note": 67, "length": 0.25 })"));
+            expectHeldNow (controller, 60, { { 0, 2 } }, "one moved ahead and one made too short");
+
+            controller.handle (settingNotes ({}));
+            expectHeldNow (controller, 0, { { 0, 1 } }, "none left");
+
+            controller.handle (settingNotes (longC));
+            expectHeldNow (controller, 60, { { 0, 1 } }, "and back");
+
+            expectEquals (timesPluginsChanged, 0, "the plugin and its window were left alone");
+            controller.onPluginsWillChange = nullptr;
+
+            // Playback is seven stretches of 4096 in, past the start of 72. Each
+            // of the rest comes once, and what is held is let go once at the end
+            // of the loop, where 67 would go on.
+            const auto at = 7 * 4096;
+            controller.handle (settingNotes (longC + R"(, { "note": 65, "at": 2 }, { "note": 72, "at": 0.5, "length": 0.25 }, { "note": 67, "at": 3.5, "length": 4 })"));
+            const auto played = pump (controller, 8 * beat - at, 441);
+
+            const auto held = [] (int k)
+            {
+                const auto place = k % (4 * beat);
+                return 60 + (place >= 2 * beat && place < 3 * beat ? 65 : 0) + (place >= 7 * beat / 2 ? 67 : 0)
+                         + (k >= 4 * beat && place >= beat / 2 && place < 3 * beat / 4 ? 72 : 0);
+            };
+
+            expectSamples (played, 0, 0, played.getNumSamples(), [&] (int k) { return held (at + k); }, 0.0f, "to the end of the loop and once more round it");
+            expectCounts (played, 1, { { 2 * beat - at, 1 }, { 3 * beat - at, 1 }, { 7 * beat / 2 - at, 1 }, { 4 * beat - at, 3 },
+                                       { 9 * beat / 2 - at, 1 }, { 19 * beat / 4 - at, 1 }, { 6 * beat - at, 1 }, { 7 * beat - at, 1 }, { 15 * beat / 2 - at, 1 } },
+                          "with nothing sent twice, and nothing left out");
+
+            // The loop's end again, and the stop with it, all in one block.
+            controller.handle (command (R"({ "do": "stop" })"));
+            expectHeldNow (controller, 0, { { 0, 2 } }, "nothing hangs when it stops");
+        }
+
+        beginTest ("Live: notes changed just where the loop goes round are let go, and come round once");
+        {
+            dawbox::Controller controller;
+            controller.handle (openingNotes (longC));
+            controller.handle (command (R"({ "do": "play" })"));
+            pump (controller, 4 * beat, 480);
+
+            controller.handle (settingNotes (R"({ "note": 62, "length": 4 }, { "note": 64, "length": 6 })"));
+            expectHeldNow (controller, 62 + 64, { { 0, 3 } }, "the old one up, the new ones down");
+            const auto rest = 4 * beat - 4096 + 100;
+            expectSamples (pump (controller, rest, 480), 0, 0, rest, [] (int) { return 62 + 64; }, 0.0f, "and once more round");
+        }
+
+        beginTest ("Live: a change to one note leaves alone another that has gone round the loop");
+        {
+            // 60 is longer than the loop, and was struck again where it went round.
+            dawbox::Controller controller;
+            controller.handle (opening ("writing.json", R"({ "loop": [1, 2], "tracks": [ )"
+                + synthTrack (R"({ "notes": [ { "note": 60, "length": 4 }, { "note": 64, "at": 1.5, "length": 0.25 } ] })", R"("report": "messages")") + " ] }"));
+            controller.handle (command (R"({ "do": "play" })"));
+            pump (controller, 2 * beat + 1000);
+
+            controller.handle (settingNotes (R"({ "note": 60, "length": 4 }, { "note": 65, "at": 1.5, "length": 0.25 })"));
+            const auto played = pump (controller, beat);
+            expectSamples (played, 0, 0, beat, [] (int k) { return 60 + (1000 + k >= beat / 2 && 1000 + k < 3 * beat / 4 ? 65 : 0); }, 0.0f, "the one that changed, over the one that didn't");
+            expectCounts (played, 1, { { beat / 2 - 1000, 1 }, { 3 * beat / 4 - 1000, 1 }, { beat - 1000, 2 } }, "which is only struck again where the loop goes round");
+        }
+
+        beginTest ("Live: the notes of a looped clip can be changed, playing or stopped");
+        {
+            dawbox::Controller controller;
+            controller.handle (openingNotes (R"({ "note": 60, "length": 0.5 })", R"("loop": 1, )"));
+            controller.handle (command (R"({ "do": "locate", "beat": 2.25 })"));
+            controller.handle (settingNotes (R"({ "note": 60, "length": 0.75 })"));
+            expectHeldNow (controller, 0, {}, "nothing is sent while stopped");
+
+            controller.handle (command (R"({ "do": "play" })"));
+            expectHeldNow (controller, 60, { { 0, 1 } }, "the third time round, from its middle");
+
+            controller.handle (settingNotes (R"({ "note": 62, "length": 0.75 })"));
+            expectSamples (pump (controller, beat), 0, 0, beat, [] (int k) { return (beat / 4 + 4096 + k) % beat < 3 * beat / 4 ? 62 : 0; }, 0.0f, "changed there, and the next time round");
+        }
+
+        beginTest ("Live: changing notes never costs the sound a block, however often it is done");
+        {
+            // Note 1 is held throughout. Note 0, the one that changes, adds
+            // nothing to what is heard, so the sound should never vary.
+            dawbox::Controller controller;
+            controller.handle (opening ("writing.json", R"({ "tracks": [ )"
+                + synthTrack (R"({ "notes": [ { "note": 1, "length": 100000 }, { "note": 0 } ] })", R"("report": "samples")") + " ] }"));
+            controller.handle (command (R"({ "do": "play" })"));
+
+            std::atomic<bool> finished { false };
+            int blocks = 0, wrong = 0;
+
+            std::thread audio ([&]
+            {
+                juce::AudioBuffer<float> block (2, 64);
+                float* channels[] = { block.getWritePointer (0), block.getWritePointer (1) };
+
+                for (; ! finished.load() || blocks < 1000; ++blocks)
+                {
+                    controller.process (channels, 2, 64);
+
+                    for (int k = 0; k < 64; ++k)
+                        if (! juce::exactlyEqual (block.getSample (0, k), 1.0f) || ! juce::exactlyEqual (block.getSample (1, k), static_cast<float> (blocks * 64 + k)))
+                            ++wrong;
+                }
+            });
+
+            for (int i = 0; i < 3000; ++i)
+                controller.handle (settingNotes (R"({ "note": 1, "length": 100000 }, { "note": 0, "at": )" + juce::String (i % 50) + R"(, "length": 60 })"));
+
+            finished.store (true);
+            audio.join();
+            expectEquals (wrong, 0, "samples that are silent, or not in their place");
+        }
+    }
+
+    void liveKeys()
+    {
+        beginTest ("Live: a key can be held by hand while stopped, one at a time, and let go");
+        {
+            dawbox::Controller controller;
+            controller.handle (openingNotes (longC));
+
+            controller.handle (command (R"({ "do": "holdKey", "track": 0, "note": 64, "velocity": 90 })"));
+            expectHeldNow (controller, 64, { { 0, 1 } }, "down");
+            controller.handle (command (R"({ "do": "holdKey", "track": 0, "note": 65, "velocity": 90 })"));
+            expectHeldNow (controller, 65, { { 0, 2 } }, "another in its place");
+            controller.handle (command (R"({ "do": "holdKey", "track": 0 })"));
+            expectHeldNow (controller, 0, { { 0, 1 } }, "none");
+            expect (! controller.hasUnsavedChanges(), "and that is no change to the session");
+
+            controller.handle (command (R"({ "do": "holdKey", "track": 0, "note": 64, "velocity": 90 })"));
+            expectHeldNow (controller, 64, { { 0, 1 } }, "down again");
+            controller.handle (command (R"({ "do": "play" })"));
+            expectHeldNow (controller, 60, { { 0, 2 } }, "playing lets go of it");
+        }
+
+        beginTest ("Live: a key held by hand while playing leaves the notes alone, and a note written there takes it over");
+        {
+            dawbox::Controller controller;
+            controller.handle (openingNotes (longC));
+            controller.handle (command (R"({ "do": "play" })"));
+            expectHeldNow (controller, 60, { { 0, 1 } }, "the note");
+
+            controller.handle (command (R"({ "do": "holdKey", "track": 0, "note": 60, "velocity": 90 })"));
+            expectHeldNow (controller, 60, {}, "a key its note already has down");
+            controller.handle (command (R"({ "do": "holdKey", "track": 0, "note": 64, "velocity": 90 })"));
+            expectHeldNow (controller, 60 + 64, { { 0, 1 } }, "one that is free");
+
+            controller.handle (settingNotes (longC + R"(, { "note": 64, "length": 2 })"));
+            expectHeldNow (controller, 60 + 64, {}, "a note written there: it is not struck again");
+            controller.handle (command (R"({ "do": "holdKey", "track": 0 })"));
+            expectHeldNow (controller, 60 + 64, {}, "and the hand letting go doesn't end it");
+
+            controller.handle (command (R"({ "do": "holdKey", "track": 0, "note": 67, "velocity": 90 })"));
+            controller.handle (settingNotes (R"({ "note": 64, "length": 2 })"));
+            expectHeldNow (controller, 64 + 67, { { 0, 2 } }, "other changes leave the hand's key down");
+
+            const auto at = 6 * 4096;
+            const auto played = pump (controller, 4 * beat - at + 100);
+            expectSamples (played, 0, 0, played.getNumSamples(), [=] (int k) { return at + k >= 4 * beat ? 64 : at + k < 2 * beat ? 64 + 67 : 67; }, 0.0f,
+                           "up to the loop's end, where every key comes up");
+        }
+
+        beginTest ("Live: a note that starts on a key held by hand ends when it should");
+        {
+            dawbox::Controller controller;
+            controller.handle (openingNotes (R"({ "note": 60, "at": 1 })"));
+            controller.handle (command (R"({ "do": "play" })"));
+            controller.handle (command (R"({ "do": "holdKey", "track": 0, "note": 60, "velocity": 90 })"));
+
+            const auto played = pump (controller, 3 * beat);
+            expectHeld (played, 0, { { 60, 0, 2 } }, "held by hand, then by the note");
+            expectCounts (played, 1, { { 0, 1 }, { beat, 2 }, { 2 * beat, 1 } }, "which strikes it again");
+
+            expectCommandFails (controller, R"({ "do": "holdKey", "track": "master", "note": 60, "velocity": 90 })", "no instrument");
+            expectCommandFails (controller, R"({ "do": "holdKey", "track": 0, "note": 128, "velocity": 90 })", R"("note" is 128)");
+            expectCommandFails (controller, R"({ "do": "holdKey", "track": 0, "note": 60 })", R"("velocity")");
+        }
+    }
+
+    void liveNewNotes()
+    {
+        beginTest ("Live: an instrument added to an empty session comes with a note held over a loop of eight bars");
+        {
+            dawbox::Controller controller;
+            controller.handle (command (R"({ "do": "addTrack", "plugin": "PROBE_SYNTH" })"));
+
+            const auto state = controller.getState();
+            expectEquals (state["tracks"][0]["name"].toString(), juce::String ("ProbeSynth"));
+            expectEquals (state["tracks"][0]["clips"][0]["name"].toString(), juce::String ("1 note"));
+            expectEquals (notesOf (controller), juce::String ("60 at 0 for 32 v100"));
+            expect (static_cast<bool> (state["loop"]["on"]), "the loop is on");
+            expectEquals (static_cast<double> (state["loop"]["end"]), 32.0);
+            expectEquals (static_cast<double> (state["length"]), 32.0);
+
+            controller.handle (command (R"({ "do": "play" })"));
+            expectSamples (pump (controller, 33 * beat, 4096), 0, 0, 33 * beat, [] (int) { return 60; }, 0.0f, "it plays at once, round and round");
+        }
+
+        beginTest ("Live: one added to a session goes over its loop, and plays at once in the middle of it");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("loop.json", R"({ "loop": [2, 6], "tracks": [ )" + synthTrack ({}) + " ] }"));
+            controller.handle (command (R"({ "do": "locate", "beat": 3 })"));
+            controller.handle (command (R"({ "do": "play" })"));
+            controller.handle (command (R"({ "do": "addTrack", "plugin": "PROBE_SYNTH" })"));
+            controller.handle (command (R"({ "do": "addTrack", "plugin": "PROBE_SYNTH" })"));
+
+            const auto state = controller.getState();
+            expectEquals (state["tracks"][1]["name"].toString() + ", " + state["tracks"][2]["name"].toString(), juce::String ("ProbeSynth, ProbeSynth 2"));
+            expectEquals (static_cast<double> (state["tracks"][1]["clips"][0]["at"]), 2.0);
+            expectEquals (notesOf (controller, 1), juce::String ("60 at 0 for 4 v100"));
+            expectEquals (static_cast<double> (state["loop"]["end"]), 6.0);
+            expectSamples (pump (controller, 512), 0, 0, 512, [] (int) { return 120; }, 0.0f, "both");
+
+            // Switched off, the loop is remembered, and new notes don't bring it back.
+            controller.handle (command (R"({ "do": "setLoop", "on": false })"));
+            controller.handle (command (R"({ "do": "addNotes", "track": 0 })"));
+            expectEquals (static_cast<double> (controller.getState()["tracks"][0]["clips"][0]["at"]), 2.0);
+            expectEquals (notesOf (controller), juce::String ("60 at 0 for 4 v100"));
+            expect (! static_cast<bool> (controller.getState()["loop"]["on"]), "still off");
+        }
+
+        beginTest ("Live: notes need something to play them");
+        {
+            dawbox::Controller controller;
+            expectCommandFails (controller, R"({ "do": "addTrack", "plugin": "PROBE" })", "no plugin on Probe takes MIDI");
+            expectCommandFails (controller, R"({ "do": "addTrack" })", R"("addTrack" needs "file")");
+            expectEquals (controller.getState()["tracks"].size(), 0, "nothing changed");
+            expect (! static_cast<bool> (controller.getState()["loop"]["on"]), "nor did the loop");
+
+            controller.handle (opening ("audio.json", R"({ "tracks": [ { "name": "Noise", "clips": [ { "file": "noise.wav" } ], "plugins": [ { "path": "PROBE" } ] } ] })"));
+            expectCommandFails (controller, R"({ "do": "addNotes", "track": 0 })", "no plugin on Noise takes MIDI");
+            expectCommandFails (controller, R"({ "do": "addNotes", "track": "master" })", "no clips");
+            expectCommandFails (controller, R"({ "do": "setNotes", "track": 0, "clip": 0, "notes": [] })", "is audio, not notes");
+            expect (! static_cast<bool> (controller.getState()["tracks"][0]["plugins"][0]["takesMidi"]), "the window can tell from its state");
+            expect (controller.getState()["tracks"][0]["clips"][0]["notes"].isVoid(), "and tell audio from notes");
+        }
+
+        beginTest ("Live: changes to notes can be taken back and done again, clip by clip");
+        {
+            const juce::String clips = R"({ "notes": [ { "note": 60 } ] }, { "at": 2, "notes": [ { "note": 70 } ] })";
+
+            dawbox::Controller controller;
+            controller.handle (opening ("writing.json", R"({ "tracks": [ )" + synthTrack (R"({ "notes": [ { "note": 50 } ] })") + ", " + synthTrack (clips) + " ] }"));
+
+            const auto set = [&] (int track, int clip, int note) { controller.handle (settingNotes (R"({ "note": )" + juce::String (note) + " }", track, clip)); };
+            const auto numberIn = [&] (int track, int clip) { return notesOf (controller, track, clip).getIntValue(); };
+
+            const auto step = [&] (const juce::String& what, int track, int clip)
+            {
+                controller.handle (command (R"({ "do": ")" + what + R"(", "track": )" + juce::String (track) + R"(, "clip": )" + juce::String (clip) + " }"));
+            };
+
+            set (1, 0, 60);
+            step ("undo", 1, 0);
+            expect (! controller.hasUnsavedChanges(), "the same notes again are no change, and there is nothing to take back");
+
+            set (1, 0, 61);
+            set (1, 1, 71);
+            set (1, 0, 62);
+            step ("undo", 1, 0);
+            expectEquals (numberIn (1, 0), 61);
+            expectEquals (numberIn (1, 1), 71, "the other clip is left alone");
+
+            // A track that goes takes its history with it, and the others keep theirs.
+            set (0, 0, 51);
+            controller.handle (command (R"({ "do": "removeTrack", "track": 0 })"));
+            step ("undo", 0, 0);
+            step ("undo", 0, 0);
+            expectEquals (numberIn (0, 0), 60, "as far back as it goes");
+
+            for (int i = 0; i < 3; ++i)
+                step ("redo", 0, 0);
+
+            expectEquals (numberIn (0, 0), 62, "and as far forward");
+
+            step ("undo", 0, 0);
+            set (0, 0, 65);
+            step ("redo", 0, 0);
+            expectEquals (numberIn (0, 0), 65, "a new change leaves nothing to do again");
+
+            expectCommandFails (controller, R"({ "do": "setNotes", "track": 0, "clip": 5, "notes": [] })", "no clip 5");
+            expectCommandFails (controller, R"({ "do": "setNotes", "track": 0, "clip": 0 })", "notes must be a list");
+            expectCommandFails (controller, R"({ "do": "setNotes", "track": 0, "clip": 0, "notes": [ { "note": 60 }, { "note": 60, "length": 0 } ] })", "notes[1].length is 0");
+            expectEquals (numberIn (0, 0), 65, "nothing changed");
+        }
+
+        beginTest ("Live: a clip keeps its own settings when its notes are changed, saved and opened again");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("settings.json", R"({ "loop": [0, 8], "tracks": [ )" + synthTrack (R"(
+                { "at": 1, "length": 6.5, "loop": 2, "notes": [ { "note": "Bb-1", "at": 0.33, "length": 5, "velocity": 17 } ] },
+                { "length": 3, "notes": [ { "note": 62 }, { "note": 64, "at": 7 } ] })", {}, R"("controllers": { "1": [[0, 0], [4, 127]] },)") + " ] }"));
+
+            const auto clips = controller.getState()["tracks"][0]["clips"];
+            expectEquals (static_cast<double> (clips[0]["room"]), 2.0, "a note can go anywhere in what goes round");
+            expectEquals (static_cast<double> (clips[1]["room"]), 3.0, "or in the clip's length");
+
+            controller.handle (settingNotes (R"({ "note": 22, "at": 0.33, "length": 5, "velocity": 17 }, { "note": 23, "at": 1.5, "length": 0.5, "velocity": 90 })"));
+            expectCommandFails (controller, R"({ "do": "setNotes", "track": 0, "clip": 0, "notes": [ { "note": 22, "at": 2 } ] })", "goes round every 2 beats");
+            controller.handle (command (R"({ "do": "saveAs", "path": "FOLDER/saved/settings.json" })"));
+
+            const auto written = dawbox::Scenario::load (folder.getChildFile ("saved/settings.json"));
+            const auto& clip = written.tracks[0].clips[0];
+            expect (clip.loop, "the clip still goes round");
+            expectEquals (clip.loopBeats, 2.0);
+            expectEquals (clip.length.value_or (0.0), 6.5);
+            expectEquals (clip.at, 1.0);
+            expect (clip.notes == std::vector<dawbox::Note> { { 22, 0.33, 5.0, 17 }, { 23, 1.5, 0.5, 90 } }, "its notes are as they were set, one longer than it can sound");
+            expectEquals (static_cast<int> (written.tracks[0].clips[1].notes.size()), 2, "the other clip has all its notes, one past its end");
+            expectEquals (static_cast<int> (written.tracks[0].controllers.size()), 1, "and the controller is there");
+        }
+
+        beginTest ("Live: a clip can be emptied and written in again, and is not saved while it is empty");
+        {
+            dawbox::Controller controller;
+            controller.handle (openingNotes (R"({ "note": 60 })"));
+            controller.handle (settingNotes ({}));
+            expectEquals (controller.getState()["tracks"][0]["clips"][0]["name"].toString(), juce::String ("no notes"));
+
+            controller.handle (command (R"({ "do": "saveAs", "path": "FOLDER/saved/empty.json" })"));
+            controller.handle (command (R"({ "do": "addPlugin", "track": 0, "path": "PROBE" })"));
+            expectEquals (controller.getState()["tracks"][0]["clips"].size(), 1, "it is still in the session");
+            controller.handle (settingNotes (R"({ "note": 62 })"));
+            controller.handle (command (R"({ "do": "play" })"));
+            expectSamples (pump (controller, 512), 0, 0, 512, [] (int) { return 62; }, 0.0f, "and plays what is written in it");
+
+            controller.handle (command (R"({ "do": "open", "path": "FOLDER/saved/empty.json" })"));
+            expectEquals (controller.getState()["tracks"][0]["clips"].size(), 0, "but it is not in the file");
+            expect (static_cast<bool> (controller.getState()["tracks"][0]["plugins"][0]["takesMidi"]), "where the window can tell there could be one");
+
+            controller.handle (command (R"({ "do": "addNotes", "track": 0 })"));
+            expectEquals (notesOf (controller), juce::String ("60 at 0 for 4 v100"), "and be given one");
+        }
+    }
+
+    //==========================================================================
     void rebuiltPlugins()
     {
         beginTest ("Live: a plugin rebuilt on disk is noticed, and reloading runs the new build with nothing lost");
@@ -2060,6 +2462,14 @@ public:
             dawbox::Controller controller;
             expectEquals (controller.getState()["available"].size(), 2, "the window is offered both");
             expectEquals (controller.getState()["available"][1]["label"].toString(), juce::String ("other build"));
+
+            // What kind each is, from what the build says of itself.
+            const auto synth = dawbox::installPlugin (juce::File (DAWBOX_PROBE_SYNTH), {});
+            const auto kinds = dawbox::listInstalledPlugins();
+            expect (kinds[2].name == "ProbeSynth" && kinds[2].mayBeInstrument, "the synth is an instrument");
+            expect (! kinds[0].mayBeInstrument && ! static_cast<bool> (controller.getState()["available"][0]["mayBeInstrument"]), "and the others are not");
+            synth.getChildFile ("Contents/Resources/moduleinfo.json").deleteFile();
+            expect (dawbox::listInstalledPlugins()[2].mayBeInstrument, "one that doesn't say might be");
 
             try
             {

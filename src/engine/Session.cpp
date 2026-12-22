@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <tuple>
+#include <utility>
 
 namespace dawbox
 {
@@ -158,7 +159,11 @@ struct Curve
     What starts in a block is found from the position alone, as with clips, so
     the transport can go anywhere. What has to be remembered is what the plugin
     was last told: a key that went down has to come up again, wherever the
-    transport has gone in the meantime. */
+    transport has gone in the meantime, and whatever has become of its note.
+
+    Threads: play() and stop() are the playing thread's. setNotes() and
+    holdKey() may be called from another while they run. The rest is for before
+    playback starts. */
 class MidiPlayer
 {
 public:
@@ -171,8 +176,41 @@ public:
         starting.reserve (1 << 10);
     }
 
-    /** `end` is the first sample the clip no longer plays. */
-    void add (const Clip& clip, Position end) { clips.push_back ({ clip, end }); }
+    ~MidiPlayer()
+    {
+        delete arriving.load();
+        delete leaving.load();
+    }
+
+    MidiPlayer (const MidiPlayer&) = delete;
+    MidiPlayer& operator= (const MidiPlayer&) = delete;
+
+    /** Gives it the clips of notes to play, in place of any it had. It takes
+        them up at its next block. No lock is shared with the playing thread,
+        so a change of notes never costs it a block, and it never has to free
+        what it is done with: that is left for the next call here. */
+    void setNotes (const std::vector<Clip>& clips, const Timing& timing)
+    {
+        auto next = std::make_unique<NoteClips>();
+
+        for (const auto& clip : clips)
+            if (clip.hasNotes())
+                next->clips.push_back ({ clip, endOf (clip, timing) });
+
+        delete arriving.exchange (next.release());  // one that was never taken up
+        delete leaving.exchange (nullptr);
+    }
+
+    /** The first sample a clip of notes no longer plays. */
+    static Position endOf (const Clip& clip, const Timing& timing)
+    {
+        return clip.length.has_value() ? timing.toSamples (clip.at + *clip.length)
+             : clip.loop               ? forever
+                                       : timing.toSamples (clip.at + clip.notesEnd());
+    }
+
+    /** Holds a key down, until this is called again. Velocity 0 is no key. */
+    void holdKey (int number, int velocity) { handAsked.store (velocity > 0 ? number * 128 + velocity : 0); }
 
     void add (const ControllerLane& drawn, const Timing& timing)
     {
@@ -199,7 +237,11 @@ public:
         controllers.push_back (std::move (controller));
     }
 
-    bool isEmpty() const { return clips.empty() && controllers.empty(); }
+    bool hasNothingToPlay() const
+    {
+        const auto* given = arriving.load();
+        return (given == nullptr || given->clips.empty()) && controllers.empty();
+    }
 
     /** The MIDI for the block play() or stop() was last called for. */
     const juce::MidiBuffer& getEvents() const { return events; }
@@ -209,6 +251,7 @@ public:
     {
         const auto to = from + numSamples;
         const auto jumped = from != expected;
+        const auto changed = takeUpNotes();
 
         events.clear();
 
@@ -217,23 +260,26 @@ public:
         if (jumped)
             letGoOfEveryKey();
 
+        // A note already under way here is played from here. Without this a
+        // long one would be silent until playback next came by its start.
+        // The same goes for notes that were changed while they played: one
+        // that is under way now goes down, and one that is not comes up.
+        if (jumped || changed)
+        {
+            findNotesUnderWay (from, timing);
+            letGoOfKeysWithNoNote();
+        }
+
         for (auto& controller : controllers)
             controller.addTo (events, from, to, jumped);
 
-        // A note already under way here is played from here. Without this a
-        // long one would be silent until playback next came by its start.
-        if (jumped)
-        {
-            findNotesUnderWay (from, timing);
+        if (jumped || changed)
+            pressKeysUnderWay();
 
-            for (const auto& press : underWay)
-                if (press.start != nowhere)
-                    goDown (press.number, press.velocity, press.end, 0);
-        }
-
+        followHand();
         starting.clear();
 
-        for (const auto& placed : clips)
+        for (const auto& placed : notes->clips)
             forEachNote (placed, from, to, timing, [&] (const Press& press)
             {
                 if (press.start >= from && press.start < to)
@@ -264,31 +310,44 @@ public:
     }
 
     /** Call for each block the transport is stopped in. The first one lets go
-        of everything that is down: keys, and pedals, which would hold them. */
+        of everything that is down: keys, and pedals, which would hold them.
+        What is then still heard is a key held by hand. */
     void stop()
     {
         events.clear();
+        takeUpNotes();
 
-        if (expected == nowhere)
-            return;
+        if (expected != nowhere)
+        {
+            letGoOfEveryKey();
 
-        letGoOfEveryKey();
+            for (auto& controller : controllers)
+                if (controller.isSwitch && controller.lastSent > 0)
+                    controller.send (events, 0, 0);
 
-        for (auto& controller : controllers)
-            if (controller.isSwitch && controller.lastSent > 0)
-                controller.send (events, 0, 0);
+            expected = nowhere;
+        }
 
-        expected = nowhere;
+        followHand();
     }
 
 private:
     static constexpr Position nowhere = -1;
     static constexpr Position notHeld = -1;
 
+    static constexpr int noKey = -1;
+
     struct NoteClip
     {
         Clip clip;
         Position end = forever;
+    };
+
+    /** All the clips of notes there are to play. */
+    struct NoteClips
+    {
+        std::vector<NoteClip> clips;
+        std::unique_ptr<NoteClips> older;  // when no longer played: the ones before them, waiting to be freed too
     };
 
     /** A note as it is played: its key going down, and when that comes up. */
@@ -355,6 +414,22 @@ private:
     };
 
     //==========================================================================
+    /** Swaps in the notes setNotes() has left, if there are any, and leaves
+        the ones they replace for it to free. */
+    bool takeUpNotes()
+    {
+        if (arriving.load() == nullptr)
+            return false;
+
+        auto replaced = std::exchange (notes, std::unique_ptr<NoteClips> (arriving.exchange (nullptr)));
+
+        // Any left there before and not freed yet go along with them. Nobody
+        // else ever leaves any, so between these two lines there can be none.
+        replaced->older.reset (leaving.exchange (nullptr));
+        leaving.store (replaced.release());
+        return true;
+    }
+
     /** Calls visit (press) for every note that starts in [from, to), and for
         some that don't: those of the times round a looped clip that come near. */
     template <typename Visit>
@@ -397,7 +472,7 @@ private:
     {
         underWay.fill ({});
 
-        for (const auto& placed : clips)
+        for (const auto& placed : notes->clips)
             forEachNote (placed, time, time, timing, [&] (const Press& press)
             {
                 auto& key = underWay[static_cast<size_t> (press.number)];
@@ -409,6 +484,55 @@ private:
         for (auto& key : underWay)
             if (key.end <= time)
                 key = {};
+    }
+
+    bool isUnderWay (int number) const { return underWay[static_cast<size_t> (number)].start != nowhere; }
+
+    void letGoOfKeysWithNoNote()
+    {
+        for (int number = 0; number < static_cast<int> (underWay.size()); ++number)
+            if (isHeld (number) && ! isUnderWay (number) && number != heldByHand)
+                letGo (number, 0);
+    }
+
+    /** A key that is down already is not struck again, but comes up when its
+        note now ends. If it was held by hand, it is the note's from here on. */
+    void pressKeysUnderWay()
+    {
+        for (const auto& press : underWay)
+        {
+            if (press.start == nowhere)
+                continue;
+
+            if (! isHeld (press.number))
+                goDown (press.number, press.velocity, press.end, 0);
+            else
+                upAt[static_cast<size_t> (press.number)] = press.end;
+
+            if (press.number == heldByHand)
+                heldByHand = noKey;
+        }
+    }
+
+    /** Presses the key holdKey() asks for, and lets go of the one before. A key
+        that a note has down is left to the note. */
+    void followHand()
+    {
+        const auto asked = handAsked.load();
+
+        if (asked == handFollowed)
+            return;
+
+        handFollowed = asked;
+
+        if (heldByHand != noKey)
+            letGo (heldByHand, 0);
+
+        if (asked == 0 || isHeld (asked / 128))
+            return;
+
+        goDown (asked / 128, asked % 128, forever, 0);
+        heldByHand = asked / 128;
     }
 
     bool isHeld (int number) const { return upAt[static_cast<size_t> (number)] != notHeld; }
@@ -423,6 +547,9 @@ private:
     {
         events.addEvent (juce::MidiMessage::noteOff (1, number), static_cast<int> (offset));
         upAt[static_cast<size_t> (number)] = notHeld;
+
+        if (number == heldByHand)
+            heldByHand = noKey;
     }
 
     /** Lets go of the keys due to come up at or before `last`. */
@@ -440,14 +567,23 @@ private:
                 letGo (number, 0);
     }
 
-    std::vector<NoteClip> clips;
+    std::unique_ptr<NoteClips> notes = std::make_unique<NoteClips>();
     std::vector<DrawnController> controllers;
+
+    // Notes on their way from setNotes() to the playing thread, and back.
+    std::atomic<NoteClips*> arriving { nullptr };
+    std::atomic<NoteClips*> leaving { nullptr };
 
     juce::MidiBuffer events;
     std::vector<Press> starting;
-    std::array<Press, 128> underWay;  // for each key, the note found under way after a jump
-    std::array<Position, 128> upAt;  // for each key, when it comes up
-    Position expected = nowhere;     // where the next block starts, if nothing jumps
+    std::array<Press, 128> underWay;  // for each key, the note found under way
+    std::array<Position, 128> upAt;   // for each key, when it comes up
+    Position expected = nowhere;      // where the next block starts, if nothing jumps
+
+    // The key held by hand: its number times 128, plus its velocity, or 0.
+    std::atomic<int> handAsked { 0 };
+    int handFollowed = 0;
+    int heldByHand = noKey;  // while no note has taken it over
 };
 
 //==============================================================================
@@ -710,6 +846,7 @@ public:
         report.name = instance->getName();
         report.version = instance->getPluginDescription().version;
         report.path = slot.path.getFullPathName();
+        report.takesMidi = instance->acceptsMidi();
 
         for (const auto& [name, value] : slot.params)
         {
@@ -925,7 +1062,7 @@ PluginChain loadChain (const Track& track, const juce::String& setting, bool has
     is how the scenario names the track. */
 void connectMidi (PluginChain& chain, const MidiPlayer& midi, const Track& track, const juce::String& setting)
 {
-    if (midi.isEmpty())
+    if (midi.hasNothingToPlay())
         return;
 
     juce::StringArray names;
@@ -1039,16 +1176,15 @@ struct Session::Impl
     {
     }
 
-    Fader& faderFor (int track)
+    TrackPlayer& playerFor (int track)
     {
-        if (track == -1)
-            return masterFader;
-
         if (track < 0 || track >= static_cast<int> (tracks.size()))
             throw Failure ("There is no track " + juce::String (track + 1));
 
-        return tracks[static_cast<size_t> (track)]->fader;
+        return *tracks[static_cast<size_t> (track)];
     }
+
+    Fader& faderFor (int track) { return track == -1 ? masterFader : playerFor (track).fader; }
 
     template <typename Visit>
     void forEachPlugin (Visit&& visit) const
@@ -1114,22 +1250,20 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
         for (size_t i = 0; i < track.clips.size(); ++i)
         {
             const auto& clip = track.clips[i];
-            const auto start = s.timing.toSamples (clip.at);
-            auto end = clip.length.has_value() ? s.timing.toSamples (clip.at + *clip.length) : forever;
+            Position end = 0;
 
             if (clip.hasNotes())
             {
                 if (clip.loop && s.timing.toSamples (clip.loopBeats) < 1)
                     throw Failure (setting + ".clips[" + juce::String (static_cast<int> (i)) + "].loop is shorter than one sample");
 
-                if (end == forever && ! clip.loop)
-                    end = s.timing.toSamples (clip.at + clip.notesEnd());
-
-                player->midi.add (clip, end);
+                end = MidiPlayer::endOf (clip, s.timing);
             }
             else
             {
                 const auto audio = cache.get (clip.file, options.sampleRate, warnings);
+                const auto start = s.timing.toSamples (clip.at);
+                end = clip.length.has_value() ? s.timing.toSamples (clip.at + *clip.length) : forever;
 
                 if (end == forever && ! clip.loop)
                     end = start + audio->getNumSamples();
@@ -1140,6 +1274,8 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
 
             s.lastClipEnd = std::max (s.lastClipEnd, end);
         }
+
+        player->midi.setNotes (track.clips, s.timing);
 
         for (const auto& controller : track.controllers)
             player->midi.add (controller, s.timing);
@@ -1274,6 +1410,16 @@ void Session::setGain (int track, double gainDb, double pan)
 {
     const auto [left, right] = levelsFor (gainDb, track == -1 ? 0.0 : pan);
     impl->faderFor (track).set (left, right);
+}
+
+void Session::holdKey (int track, int number, int velocity)
+{
+    impl->playerFor (track).midi.holdKey (number, velocity);
+}
+
+void Session::setNotes (int track, const std::vector<Clip>& clips)
+{
+    impl->playerFor (track).midi.setNotes (clips, impl->timing);
 }
 
 float Session::takePeak (int track) { return impl->faderFor (track).takePeak(); }

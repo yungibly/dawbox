@@ -329,6 +329,18 @@ input[type="range"]:focus::-webkit-slider-thumb { background: var(--accent); }
 
 .clip.looped { border-style: dashed; }
 
+/* A clip of notes opens when it is clicked, so there is always enough of it to click. */
+.clip.notes { min-width: 34px; cursor: pointer; }
+.clip.notes:hover, .clip.notes.open { border-color: var(--accent); }
+.clip.notes.open { background: #2c566f; }
+
+.add-notes {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  color: var(--dim);
+}
+
 #add-row .strip { padding: 10px 12px; }
 #add-row { border-bottom: 0; }
 
@@ -351,7 +363,7 @@ input[type="range"]:focus::-webkit-slider-thumb { background: var(--accent); }
   z-index: 4;
 }
 
-#loop-shade {
+.loop-shade {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -360,9 +372,9 @@ input[type="range"]:focus::-webkit-slider-thumb { background: var(--accent); }
   border-right: 1px solid rgba(92, 200, 255, 0.5);
 }
 
-#loop-shade.off { display: none; }
+.loop-shade.off { display: none; }
 
-#playhead {
+.playhead {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -370,6 +382,193 @@ input[type="range"]:focus::-webkit-slider-thumb { background: var(--accent); }
   width: 1px;
   background: var(--text);
   will-change: transform;
+}
+
+/* The piano roll, on the clip of notes that is open. It is one block that
+   scrolls both ways: its left side stays put sideways, its ruler up and down. */
+
+#notes {
+  --row: 12px;
+  flex: 0 0 44%;
+  min-height: 0;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+}
+
+#notes[hidden] { display: none; }
+
+/* A scroll bar would lie over the ends of the last notes, which is where they are dragged. */
+#notes::-webkit-scrollbar { display: none; }
+
+/* As wide as the window at a zoom of 1, so that beats are where they are in the lanes. */
+#notes-content {
+  display: flex;
+  width: calc(var(--strip) + (100% - var(--strip)) * var(--zoom, 1));
+}
+
+#notes-side {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  display: flex;
+  align-items: flex-start;
+  flex: 0 0 var(--strip);
+  width: var(--strip);
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+}
+
+#notes-controls {
+  position: sticky;
+  top: 0;
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+}
+
+#notes-controls p {
+  margin: 8px 0 0;
+  color: var(--dim);
+  font-size: 11px;
+}
+
+#notes-count { color: var(--dim); }
+#velocity { grid-template-columns: 46px 1fr 26px; }
+
+#grid {
+  display: flex;
+  margin-top: 8px;
+}
+
+#grid button {
+  flex: 1;
+  margin-left: -1px;
+  padding: 1px 0;
+  border-radius: 0;
+  color: var(--dim);
+  font-size: 11px;
+}
+
+#grid button:first-child { margin-left: 0; border-radius: 4px 0 0 4px; }
+#grid button:last-child { border-radius: 0 4px 4px 0; }
+#grid button.on { background: #30343c; color: var(--accent); }
+
+/* Black keys and their rows, which repeat every octave, down from G8 at the
+   top. The line is under each C. */
+#keys, #roll-area {
+  height: calc(var(--row) * 128);
+  background-image: linear-gradient(to bottom,
+    var(--white) 12px, var(--black) 12px, var(--black) 24px, var(--white) 24px, var(--white) 48px,
+    var(--black) 48px, var(--black) 60px, var(--white) 60px, var(--white) 72px,
+    var(--black) 72px, var(--black) 84px, var(--white) 84px, var(--white) 95px, var(--octave) 95px, var(--octave) 96px,
+    var(--white) 96px, var(--white) 108px, var(--black) 108px, var(--black) 120px, var(--white) 120px, var(--white) 132px,
+    var(--black) 132px, var(--black) 144px);
+  background-size: 100% 144px;
+}
+
+#keys {
+  --white: #43474f;
+  --black: #1b1d21;
+  --octave: #1b1d21;
+  position: relative;
+  flex: 0 0 36px;
+  margin-top: 16px;
+}
+
+#keys span {
+  position: absolute;
+  right: 4px;
+  font-size: 9px;
+  line-height: var(--row);
+}
+
+#roll {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+#roll-ruler {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 16px;
+  background: var(--panel);
+  color: var(--dim);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+#roll-ruler span {
+  position: absolute;
+  top: 0;
+  height: 16px;
+  padding-left: 4px;
+  border-left: 1px solid #3a3e47;
+}
+
+#roll-area {
+  --white: #1b1d21;
+  --black: var(--bg);
+  --octave: #2c2f36;
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+}
+
+/* The pointer is always on the area itself. What is drawn in it is replaced
+   between one click and the next, which would then not make a double-click. */
+#roll-area > * { pointer-events: none; }
+
+#roll-lines i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #212429;
+}
+
+#roll-lines i.beat { background: #2a2d34; }
+#roll-lines i.bar { background: #3f444e; }
+
+.outside {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(10, 11, 13, 0.55);
+}
+
+#roll-before { left: 0; }
+#roll-after { right: 0; }
+
+.note {
+  position: absolute;
+  height: 11px;
+  min-width: 3px;
+  padding-left: 3px;
+  border-radius: 2px;
+  background: rgba(92, 200, 255, calc(0.3 + 0.6 * var(--velocity)));
+  color: #0b1a22;
+  font-size: 9px;
+  line-height: 11px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.note.selected {
+  background: rgba(233, 246, 255, calc(0.45 + 0.55 * var(--velocity)));
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.note.echo {
+  background: rgba(92, 200, 255, calc(0.1 + 0.15 * var(--velocity)));
+  color: transparent;
+}
+
+#roll-box {
+  position: absolute;
+  border: 1px solid var(--accent);
+  background: rgba(92, 200, 255, 0.1);
 }
 
 /* The master, and the line of messages under it ---------------------------- */

@@ -63,16 +63,21 @@ code is 1.
 This section is about the Mac, the only place the window has been used.
 
 Open dawbox from Applications, the Dock or Spotlight, add a loop with
-**+ Add audio**, and press Space.
+**+ Add audio** or an instrument with **+ Add instrument**, and press Space.
 
 - **Transport**: play and stop (Space), back to the start, the loop on or off
   and where it runs, the tempo. Click the ruler to move the playhead.
 - **Each track**: a gain fader, a pan, a level meter, its clips on the
-  timeline, and its plugins. A clip of notes shows how many it holds.
-  Double-click a fader to put it back to the middle,
-  or a name to change it.
+  timeline, and its plugins. Double-click a fader to put it back to the
+  middle, or a name to change it.
 - **Plugins**: a track's **+** lists what is in dawbox's plugin folder, or
   takes any `.vst3` file. Click a plugin's name to open its own window.
+- **Instruments**: **+ Add instrument** lists those in dawbox's plugin folder,
+  or takes any `.vst3` file. The new track has a clip with one note in it, C3,
+  held for the length of the loop. A track that has a plugin which takes notes
+  but no clips offers **+ Add notes**, which adds the same clip.
+- **Notes**: click a clip of notes to open it under the tracks, and write in
+  it. See [Writing notes](#writing-notes).
 - **Sidechains**: a plugin that has a sidechain input shows **sc:** and the
   track that feeds it. Click it to choose another track, or nothing.
 - **Open, Save, Save As**: a session is a scenario file, the same kind the
@@ -87,7 +92,8 @@ Open dawbox from Applications, the Dock or Spotlight, add a loop with
   lose unsaved changes.
 
 The first audio added to an empty session sets the loop to its own length.
-Clips are not stretched, so set the tempo to the loop's.
+Clips are not stretched, so set the tempo to the loop's. An instrument added to
+an empty session sets the loop to 8 bars.
 
 **A rebuilt plugin is picked up by itself.** When the file of a plugin in the
 session changes on disk, dawbox loads the new build within a second or two,
@@ -96,9 +102,34 @@ keeps the plugin's state, and puts its window back where it was.
 It plays through the Mac's current output, at whatever rate that is already
 running at, alongside everything else. It takes nothing over.
 
-What the window does not do yet: move or trim clips, write notes, or draw
-automation and controllers. Those are done by editing the scenario file, then
-pressing Reload. It plays the notes a scenario holds, not a MIDI keyboard.
+What the window does not do yet: move or trim clips, or draw automation and
+controllers. Those are done by editing the scenario file, then pressing Reload.
+It plays the notes a scenario holds, not a MIDI keyboard.
+
+### Writing notes
+
+Clicking a clip of notes opens a piano roll under the tracks. It shows the loop
+from side to side, and follows it when it is changed.
+
+| To | Do |
+| --- | --- |
+| Add a note | Click where there is none. It starts at the grid line before the click, and is as long and as hard as the last note touched. |
+| Move a note | Drag it. |
+| Make it longer or shorter | Drag its end. |
+| Remove it | Double-click it, or click it and press Delete. |
+| Select several | Drag a box over empty space, or Shift-click or Cmd-click each. Cmd-A selects all. Moving, lengthening, removing and the velocity then go for all of them. |
+| Set how hard it is played | Select it and move **Velocity**. With nothing selected that is for the next note. A brighter note is a harder one. |
+| Change the grid | **Bar** to **1/32**, or **Off**. Picking one also sets how long the next note is. |
+| Undo, redo | Cmd-Z, Shift-Cmd-Z. This is for the notes only, in the clip that is open, since the session was opened. |
+| Hear a key | Click the keys beside the roll. A note is also heard when it is added or moved, playing or stopped. |
+| Zoom | Pinch, or hold Cmd and scroll. |
+| Close it | Esc, or the ×. |
+
+A change is heard at once, without stopping. In a clip that repeats (`loop`),
+the first time round is the one to write in, and the others are shown dimmed.
+Notes can't be put where the clip would not play them. Ones a scenario has there
+are shown dimmed too, and kept. To write further on than what is shown, make the
+loop longer. A clip left with no notes at all is not saved.
 
 ## dawbox's plugin folder
 
@@ -419,8 +450,9 @@ src/cli/          the dawbox command
 src/app/          the window: audio output, dialogs, plugin editor windows
   icon/           the app's icon, in Apple's layered format: three plain shapes
                   and a gradient. Xcode's Icon Composer opens it
-  ui/             the page the window shows: plain HTML, CSS and JavaScript,
-                  with a stand-in (mock.js) for previewing it in a browser
+  ui/             the page the window shows: plain HTML, CSS and JavaScript
+                  (notes.js is the piano roll), with a stand-in (mock.js) for
+                  previewing it in a browser
 tests/            EngineTests.cpp, and probe/: a plugin that reports what its
                   host tells it and feeds it, as an effect and as an
                   instrument, which the tests play through

@@ -4,8 +4,10 @@
 // the session; the page draws the state it reports and sends back the same
 // plain commands anything else could send: { do: "play" }, { do: "setGain", ... }.
 // A few commands are for the app around the page, because they need a dialog
-// or a window: chooseOpen, chooseSaveAs, chooseAudio, choosePlugin, openEditor,
-// showPluginFolder.
+// or a window: chooseOpen, chooseSaveAs, chooseAudio, chooseInstrument,
+// choosePlugin, openEditor, showPluginFolder.
+//
+// The piano roll that opens on a clip of notes is in notes.js.
 //
 // Opened in a browser instead of inside dawbox, it talks to a stand-in
 // (mock.js), which is how to work on how it looks without building anything.
@@ -65,7 +67,8 @@ function show(input, value) {
 //==============================================================================
 // A strip: a name, a gain fader, a pan (not on the master), a meter, plugins.
 
-function fader(label, min, max, step, toText, whenMoved) {
+/** `middle` is where a double-click puts it back to: 0 dB, or centre. */
+function fader(label, min, max, step, toText, whenMoved, middle = 0) {
   const slider = el('input', { type: 'range', min, max, step });
   const value = el('span', { className: 'value' });
 
@@ -78,10 +81,10 @@ function fader(label, min, max, step, toText, whenMoved) {
     whenMoved(Number(slider.value));
   });
 
-  // Double-click puts it back to the middle: 0 dB, or centre.
   slider.addEventListener('dblclick', () => {
-    slider.value = 0;
+    slider.value = middle;
     slider.dispatchEvent(new Event('input'));
+    slider.dispatchEvent(new Event('change'));
   });
 
   const set = (number) => {
@@ -91,7 +94,7 @@ function fader(label, min, max, step, toText, whenMoved) {
     if (!slider.held) slider.value = number;
   };
 
-  return { nodes: [el('span', { textContent: label }), slider, value], set };
+  return { nodes: [el('span', { textContent: label }), slider, value], slider, set };
 }
 
 function pluginList(track, plugins) {
@@ -221,18 +224,30 @@ function buildRows() {
     const strip = buildStrip(track, index);
     const lane = el('div', { className: 'lane' });
 
-    for (const clip of track.clips) {
+    track.clips.forEach((clip, place) => {
       // A looped clip with no length of its own plays to the end of what is shown.
       const length = clip.length ?? state.length - clip.at;
 
-      lane.append(
-        el('div', {
-          className: clip.loop ? 'clip looped' : 'clip',
-          textContent: clip.loop ? `↻ ${clip.name}` : clip.name,
-          title: clip.name,
-          style: `left: ${(clip.at / state.length) * 100}%; width: ${(length / state.length) * 100}%`,
-        }),
-      );
+      const box = el('div', {
+        className: `clip${clip.loop ? ' looped' : ''}${clip.notes ? ' notes' : ''}`,
+        textContent: clip.loop ? `↻ ${clip.name}` : clip.name,
+        title: clip.notes ? `${clip.name}\nClick to write in it` : clip.name,
+        style: `left: ${(clip.at / state.length) * 100}%; width: ${(length / state.length) * 100}%`,
+      });
+
+      if (clip.notes) {
+        box.dataset.place = `${index} ${place}`;
+        box.addEventListener('click', () => openNotes(index, place));
+      }
+
+      lane.append(box);
+    });
+
+    // An instrument with nothing to play yet.
+    if (track.clips.length === 0 && track.plugins.some((plugin) => plugin.takesMidi)) {
+      const add = el('button', { className: 'add-notes', textContent: '+ Add notes' });
+      add.addEventListener('click', () => send('addNotes', { track: index }));
+      lane.append(add);
     }
 
     strips.push(strip);
@@ -243,7 +258,9 @@ function buildRows() {
   $('master').replaceChildren(masterStrip.node, el('div', { className: 'lane' }));
 
   $('empty-hint').textContent =
-    state.tracks.length === 0 ? 'Add a loop, or any audio file. The first one sets the loop to its own length.' : '';
+    state.tracks.length === 0
+      ? 'Add a loop, or any audio file: the first one sets the loop to its own length. Or an instrument, which comes with a note to play.'
+      : '';
 
   meterLevels = new Map();
 }
@@ -267,6 +284,7 @@ function drawRuler() {
 }
 
 function onState(latest) {
+  const previous = state || latest;
   state = latest;
 
   document.title = `dawbox: ${state.name}`;
@@ -283,7 +301,7 @@ function onState(latest) {
   const latestShape = JSON.stringify([
     state.length,
     state.beatsPerBar,
-    state.tracks.map((track) => [track.clips, track.plugins]),
+    state.tracks.map((track) => [track.clips.map((clip) => ({ ...clip, notes: Boolean(clip.notes) })), track.plugins]),
     state.master.plugins,
   ]);
 
@@ -295,6 +313,7 @@ function onState(latest) {
   state.tracks.forEach((track, index) => strips[index].update(track));
   masterStrip.update(state.master);
   drawRuler();
+  updateNotesEditor(previous);
   showStatus();
 }
 
@@ -319,6 +338,8 @@ function onMeters(meters) {
 
   const width = $('overlay').clientWidth;
   $('playhead').style.transform = `translateX(${Math.min(1, meters.beat / state.length) * width}px)`;
+
+  moveNotesPlayhead(meters.beat);
 
   meters.peaks.forEach((peak, index) => strips[index] && showLevel(index, strips[index].level, peak));
   if (masterStrip) showLevel('master', masterStrip.level, meters.master);
@@ -350,6 +371,7 @@ function showStatus(problem) {
 }
 
 function onProblem(problem) {
+  forgetSentNotes();
   problemTimer = 0;
   showStatus(problem);
 }
@@ -367,8 +389,9 @@ function onNotice(notice) {
 }
 
 //==============================================================================
-// The list that opens under a button: from a plugin "+", what is in dawbox's
-// own plugin folder; from a plugin's "sc", the tracks that can feed it.
+// The list that opens under a button: from a plugin "+" or "Add instrument",
+// what is in dawbox's own plugin folder; from a plugin's "sc", the tracks that
+// can feed it.
 
 function closeMenu() {
   $('menu').hidden = true;
@@ -413,6 +436,22 @@ function openPluginMenu(button, track) {
   openMenu(button, rows);
 }
 
+function openInstrumentMenu(button) {
+  const rows = state.available
+    .filter((plugin) => plugin.mayBeInstrument)
+    .map((plugin) => menuItem(plugin.name, plugin.label, () => send('addTrack', { plugin: plugin.path })));
+
+  if (rows.length === 0) rows.push(el('p', { textContent: "There is no instrument in dawbox's plugin folder." }));
+
+  rows.push(
+    el('hr'),
+    menuItem('Choose a file…', '', () => send('chooseInstrument')),
+    menuItem('Show the plugin folder', '', () => send('showPluginFolder')),
+  );
+
+  openMenu(button, rows);
+}
+
 function openSidechainMenu(button, track, slot) {
   const plugin = (track === 'master' ? state.master : state.tracks[track]).plugins[slot];
   const rows = [el('p', { textContent: 'Sidechain from' })];
@@ -429,7 +468,7 @@ function openSidechainMenu(button, track, slot) {
 }
 
 document.addEventListener('pointerdown', (event) => {
-  if (!event.target.closest('#menu, .add-plugin, .sidechain')) closeMenu();
+  if (!event.target.closest('#menu, .add-plugin, .sidechain, #addInstrument')) closeMenu();
 });
 
 //==============================================================================
@@ -442,6 +481,7 @@ $('reload').addEventListener('click', () => send('reload'));
 $('save').addEventListener('click', () => send('save'));
 $('saveAs').addEventListener('click', () => send('chooseSaveAs'));
 $('addAudio').addEventListener('click', () => send('chooseAudio'));
+$('addInstrument').addEventListener('click', (event) => openInstrumentMenu(event.currentTarget));
 
 $('tempo').addEventListener('change', (event) => send('setTempo', { tempo: Number(event.target.value) }));
 $('loopOn').addEventListener('change', (event) => send('setLoop', { on: event.target.checked }));
@@ -454,11 +494,13 @@ function sendLoop() {
 $('loopFrom').addEventListener('change', sendLoop);
 $('loopBars').addEventListener('change', sendLoop);
 
-// A click on the ruler moves the playhead to the nearest beat.
-$('ruler').addEventListener('click', (event) => {
-  const place = $('ruler').getBoundingClientRect();
+/** A click on a ruler moves the playhead to the nearest beat. */
+function locateAt(ruler, event) {
+  const place = ruler.getBoundingClientRect();
   send('locate', { beat: Math.max(0, Math.round(((event.clientX - place.left) / place.width) * state.length)) });
-});
+}
+
+$('ruler').addEventListener('click', (event) => locateAt($('ruler'), event));
 
 window.addEventListener('keydown', (event) => {
   const typing = event.target instanceof HTMLInputElement && (event.target.type === 'number' || event.target.type === 'text');
@@ -477,8 +519,10 @@ window.addEventListener('keydown', (event) => {
     location.reload();
   } else if (event.key === 'Enter' && typing) {
     event.target.blur();
-  } else if (event.key === 'Escape') {
+  } else if (event.key === 'Escape' && !$('menu').hidden) {
     closeMenu();
+  } else if (!typing && notesKey(event)) {
+    event.preventDefault();
   }
 });
 
@@ -493,12 +537,22 @@ window.dawboxSelfTest = () => ({
   tracks: document.querySelectorAll('.track').length,
   clips: document.querySelectorAll('.clip').length,
   plugins: document.querySelectorAll('.plugin').length,
+  notes: editing && document.querySelectorAll('.note:not(.echo)').length, // in the clip that is open, if one is
   sidechains: [...document.querySelectorAll('.sidechain')].map((button) => button.textContent),
   available: state ? state.available.length : null,
   position: $('position').textContent,
   status: $('status').textContent,
   errors,
 });
+
+/** For DAWBOX_SELFTEST=notes: opens the first clip of notes and adds one at its
+    start, above all the others, as clicking there would. */
+window.dawboxSelfTestAddNote = () => {
+  document.querySelector('.clip.notes').click();
+  addNote({ at: 0, note: Math.max(59, ...editing.notes.map(({ note }) => note)) + 1 });
+};
+
+setUpNotesEditor();
 
 backend.addEventListener('state', onState);
 backend.addEventListener('meters', onMeters);

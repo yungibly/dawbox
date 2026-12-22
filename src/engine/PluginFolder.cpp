@@ -8,6 +8,20 @@
 namespace dawbox
 {
 
+namespace
+{
+
+bool mayBeInstrument (const juce::File& bundle)
+{
+    const auto info = bundle.getChildFile ("Contents/Resources/moduleinfo.json");
+
+    // It is JSON but for commas JUCE's reader won't have. "Instrument" is one
+    // of the kinds of plugin the format has a word for, and is written so.
+    return ! info.existsAsFile() || info.loadFileAsString().contains ("\"Instrument\"");
+}
+
+} // namespace
+
 juce::File pluginFolder()
 {
     if (const auto chosen = juce::SystemStats::getEnvironmentVariable ("DAWBOX_PLUGINS", {}); chosen.isNotEmpty())
@@ -36,7 +50,7 @@ std::vector<InstalledPlugin> listInstalledPlugins()
         if (label.containsIgnoreCase (".vst3"))
             continue;
 
-        plugins.push_back ({ bundle.getFileNameWithoutExtension(), label == "." ? juce::String() : label, bundle });
+        plugins.push_back ({ bundle.getFileNameWithoutExtension(), label == "." ? juce::String() : label, bundle, mayBeInstrument (bundle) });
     }
 
     std::sort (plugins.begin(), plugins.end(), [] (const InstalledPlugin& a, const InstalledPlugin& b)

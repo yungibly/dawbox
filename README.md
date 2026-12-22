@@ -41,7 +41,7 @@ Run these from the repo root.
 | `cmake --build --preset release --target install-app` | *Mac only.* Puts the window in `/Applications` as dawbox, replacing the copy there. A dawbox that is open carries on as it was until it is quit and reopened. |
 | `ctest --preset release` | Runs the tests. Takes a couple of seconds. |
 | `build/release/dawbox render <scenario.json> <out.wav>` | Plays a scenario and writes what comes out of the master. |
-| `build/release/dawbox params <plugin.vst3>` | Lists a plugin's parameters. |
+| `build/release/dawbox params <plugin.vst3>` | Lists a plugin's parameters, and says what it takes: how many channels (`inputs`), a sidechain (`sidechainInput`), MIDI (`takesMidi`), and whether it is an `instrument`. |
 | `build/release/dawbox plugins` | Lists what is in dawbox's own plugin folder, and where the folder is. |
 | `build/release/dawbox install <plugin.vst3> [--as <label>]` | Copies a build into that folder, for the window to offer. |
 | `open -a /Applications/dawbox.app [scenario.json]` | *Mac only.* Opens the window, on that scenario if one is given. A dawbox that is already open switches to it. |
@@ -246,10 +246,14 @@ something else: the kick, for a plugin on the bass.
   feed each other in a circle.
 - The sidechain arrives lined up with the plugin's own input, whatever latency
   the plugins before either of them have.
-- The sidechain input is the plugin's first input after its main one. It is fed
-  in stereo, or summed to mono for a plugin that takes nothing else there (the
-  report's `warnings` say so). A plugin with no such input is an error.
-  `dawbox params <plugin>` says whether it has one (`sidechainInput`).
+- The sidechain input is the plugin's first input after its main one. An
+  instrument often has no main input: if its first input is off until a host
+  asks for it, that is its sidechain. It is fed in stereo, or summed to mono
+  for a plugin that takes nothing else there (the report's `warnings` say so).
+  A plugin with no such input is an error. `dawbox params <plugin>` says
+  whether it has one (`sidechainInput`).
+- A plugin with no audio input, as most instruments are, replaces whatever sound
+  comes before it on its track. The report's `warnings` say so if there is any.
 
 ## What a render is
 
@@ -332,7 +336,8 @@ src/app/          the window: audio output, dialogs, plugin editor windows
   ui/             the page the window shows: plain HTML, CSS and JavaScript,
                   with a stand-in (mock.js) for previewing it in a browser
 tests/            EngineTests.cpp, and probe/: a plugin that reports what its
-                  host tells it and feeds it, which the tests play through
+                  host tells it and feeds it, as an effect and as an
+                  instrument, which the tests play through
 external/         JUCE, pinned as a git submodule
 build/, out/      generated; not committed
 ```

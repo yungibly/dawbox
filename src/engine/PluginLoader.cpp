@@ -184,6 +184,24 @@ std::unique_ptr<juce::AudioPluginInstance> loadPlugin (const juce::File& bundle,
     return instance;
 }
 
+std::optional<int> sidechainInputOf (const juce::AudioPluginInstance& plugin)
+{
+    const auto* first = plugin.getBus (true, 0);
+
+    if (first == nullptr)
+        return std::nullopt;
+
+    if (plugin.getPluginDescription().isInstrument && ! first->isEnabledByDefault())
+        return 0;
+
+    return plugin.getBusCount (true) > 1 ? std::optional<int> (1) : std::nullopt;
+}
+
+bool isMidiController (const juce::AudioProcessorParameter& parameter)
+{
+    return ! parameter.isAutomatable() && parameter.getName (256).startsWith ("MIDI CC ");
+}
+
 juce::String parameterId (const juce::AudioProcessorParameter& parameter)
 {
     if (const auto* hosted = dynamic_cast<const juce::HostedAudioProcessorParameter*> (&parameter))
@@ -213,7 +231,8 @@ juce::AudioProcessorParameter& findParameter (juce::AudioPluginInstance& plugin,
     juce::StringArray available;
 
     for (auto* parameter : plugin.getParameters())
-        available.add (parameter->getName (256));
+        if (! isMidiController (*parameter))
+            available.add (parameter->getName (256));
 
     throw Failure (plugin.getName() + " has no parameter called \"" + idOrName + "\". It has: "
                    + (available.isEmpty() ? juce::String ("none") : available.joinIntoString (", ")));

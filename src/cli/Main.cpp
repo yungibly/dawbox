@@ -158,6 +158,9 @@ int params (const juce::StringArray& args)
 
     for (const auto* parameter : plugin->getParameters())
     {
+        if (dawbox::isMidiController (*parameter))
+            continue;
+
         auto* entry = new juce::DynamicObject();
         entry->setProperty ("id", dawbox::parameterId (*parameter));
         entry->setProperty ("name", parameter->getName (256));
@@ -173,7 +176,9 @@ int params (const juce::StringArray& args)
     report->setProperty ("path", path.getFullPathName());
     report->setProperty ("inputs", plugin->getMainBusNumInputChannels());
     report->setProperty ("outputs", plugin->getMainBusNumOutputChannels());
-    report->setProperty ("sidechainInput", plugin->getBusCount (true) > 1);
+    report->setProperty ("sidechainInput", dawbox::sidechainInputOf (*plugin).has_value());
+    report->setProperty ("instrument", plugin->getPluginDescription().isInstrument);
+    report->setProperty ("takesMidi", plugin->acceptsMidi());
     report->setProperty ("params", parameters);
 
     print (report);

@@ -281,15 +281,16 @@ struct Lane
 };
 
 /** Plain stereo in and out with nothing else connected, but for the sidechain
-    input, which is as given. The sidechain is the first input after the main one. */
+    input, which is as given. */
 juce::AudioProcessor::BusesLayout stereoWith (const juce::AudioPluginInstance& plugin, const juce::AudioChannelSet& sidechain)
 {
+    const auto sidechainInput = sidechainInputOf (plugin);
     auto layout = plugin.getBusesLayout();
 
     for (int i = 0; i < layout.inputBuses.size(); ++i)
-        layout.inputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo()
-                                           : i == 1 ? sidechain
-                                                    : juce::AudioChannelSet::disabled();
+        layout.inputBuses.getReference (i) = i == sidechainInput ? sidechain
+                                           : i == 0              ? juce::AudioChannelSet::stereo()
+                                                                 : juce::AudioChannelSet::disabled();
 
     for (int i = 0; i < layout.outputBuses.size(); ++i)
         layout.outputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
@@ -304,16 +305,13 @@ void useStereoIfPossible (juce::AudioPluginInstance& plugin)
     plugin.setBusesLayout (stereoWith (plugin, juce::AudioChannelSet::disabled()));
 }
 
-bool hasSidechainInput (const juce::AudioPluginInstance& plugin)
-{
-    return plugin.getBusCount (true) > 1;
-}
-
 /** Switches the plugin's sidechain input on: stereo, or mono for a plugin that
     takes no other. `setting` and `source` are for the message when it can't. */
 void connectSidechain (juce::AudioPluginInstance& plugin, const juce::String& setting, const juce::String& source)
 {
-    if (! hasSidechainInput (plugin))
+    const auto sidechainInput = sidechainInputOf (plugin);
+
+    if (! sidechainInput.has_value())
         throw Failure (setting + " is \"" + source + "\", but " + plugin.getName() + " has no sidechain input");
 
     const auto choices = { juce::AudioChannelSet::stereo(), juce::AudioChannelSet::mono() };
@@ -327,7 +325,7 @@ void connectSidechain (juce::AudioPluginInstance& plugin, const juce::String& se
     for (const auto& channels : choices)
     {
         auto layout = plugin.getBusesLayout();
-        layout.inputBuses.getReference (1) = channels;
+        layout.inputBuses.getReference (*sidechainInput) = channels;
 
         if (plugin.setBusesLayout (layout))
             return;
@@ -353,7 +351,8 @@ public:
                   juce::AudioPlayHead& playHead, double startBeat, juce::StringArray& warnings)
         : instance (loadPlugin (slot.path, options.sampleRate, options.blockSize, options.loadFromCopies))
     {
-        report.hasSidechainInput = hasSidechainInput (*instance);
+        const auto sidechainInput = sidechainInputOf (*instance);
+        report.hasSidechainInput = sidechainInput.has_value();
         report.sidechain = slot.sidechain;
 
         if (slot.sidechain.isEmpty())
@@ -402,7 +401,9 @@ public:
 
         report.latencySamples = instance->getLatencySamples();
 
-        numInputs = instance->getMainBusNumInputChannels();
+        // An instrument whose only input is a sidechain has nothing for the
+        // track's own sound to go into.
+        numInputs = sidechainInput == 0 ? 0 : instance->getMainBusNumInputChannels();
         numOutputs = instance->getMainBusNumOutputChannels();
         scratch.setSize (juce::jmax (1, instance->getTotalNumInputChannels(), instance->getTotalNumOutputChannels()),
                          options.blockSize);
@@ -416,11 +417,11 @@ public:
         if (slot.sidechain.isNotEmpty())
         {
             // Where the sidechain's channels sit among those the plugin is
-            // handed: after the main input's, however many those are.
-            sidechainChannels = juce::jmin (2, instance->getChannelCountOfBus (true, 1));
+            // handed: after the main input's, if there is one.
+            sidechainChannels = juce::jmin (2, instance->getChannelCountOfBus (true, *sidechainInput));
 
             for (int channel = 0; channel < sidechainChannels; ++channel)
-                sidechainAt[static_cast<size_t> (channel)] = instance->getChannelIndexInProcessBlockBuffer (true, 1, channel);
+                sidechainAt[static_cast<size_t> (channel)] = instance->getChannelIndexInProcessBlockBuffer (true, *sidechainInput, channel);
 
             if (sidechainChannels == 1)
                 warnings.add (report.name + " on " + trackName + " has a mono sidechain input: " + slot.sidechain + " is summed to mono going into it.");
@@ -436,6 +437,7 @@ public:
     juce::AudioPluginInstance& getInstance() { return *instance; }
     const PluginReport& getReport() const { return report; }
     int currentLatency() const { return instance->getLatencySamples(); }
+    bool takesAudio() const { return numInputs > 0; }
 
     //==========================================================================
     // The sidechain. The track that feeds it has to arrive lined up with the
@@ -535,16 +537,25 @@ private:
 
 using PluginChain = std::vector<std::unique_ptr<HostedPlugin>>;
 
-/** `setting` is how the scenario names the track: tracks[0], or master. */
-PluginChain loadChain (const Track& track, const juce::String& setting, const SessionOptions& options,
+/** `setting` is how the scenario names the track: tracks[0], or master.
+    `hasSound` is whether there is any sound for the first plugin to work on. */
+PluginChain loadChain (const Track& track, const juce::String& setting, bool hasSound, const SessionOptions& options,
                        juce::AudioPlayHead& playHead, double startBeat, juce::StringArray& warnings)
 {
     PluginChain chain;
 
     for (size_t slot = 0; slot < track.plugins.size(); ++slot)
+    {
         chain.push_back (std::make_unique<HostedPlugin> (track.plugins[slot], track.name,
                                                          setting + ".plugins[" + juce::String (static_cast<int> (slot)) + "]",
                                                          options, playHead, startBeat, warnings));
+
+        if (hasSound && ! chain.back()->takesAudio())
+            warnings.add (chain.back()->getReport().name + " on " + track.name
+                          + " takes no audio in, so what comes before it there is not heard.");
+
+        hasSound = true;
+    }
 
     return chain;
 }
@@ -719,7 +730,7 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
             player->clips.push_back (std::move (clipPlayer));
         }
 
-        player->plugins = loadChain (track, "tracks[" + juce::String (static_cast<int> (index)) + "]",
+        player->plugins = loadChain (track, "tracks[" + juce::String (static_cast<int> (index)) + "]", ! track.clips.empty(),
                                      options, s.transport, startBeat, warnings);
 
         const auto [left, right] = levelsFor (track.gainDb, track.pan);
@@ -728,7 +739,7 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
         s.tracks.push_back (std::move (player));
     }
 
-    s.master = loadChain (scenario.master, "master", options, s.transport, startBeat, warnings);
+    s.master = loadChain (scenario.master, "master", true, options, s.transport, startBeat, warnings);
 
     const auto masterLevel = levelsFor (scenario.master.gainDb, 0.0).first;
     s.masterFader.reset (masterLevel, masterLevel);

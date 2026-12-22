@@ -85,10 +85,11 @@ public:
 
     //==========================================================================
     /** Fills in the paths of the three builds of the probe plugin. PROBE has a
-        stereo sidechain input, PROBE_B has none, PROBE_C has a mono one. */
+        stereo sidechain input, PROBE_B has none, PROBE_C has a mono one.
+        PROBE_SYNTH is the instrument. */
     static juce::String withProbes (const juce::String& json)
     {
-        return json.replace ("PROBE_B", DAWBOX_PROBE_B).replace ("PROBE_C", DAWBOX_PROBE_C).replace ("PROBE", DAWBOX_PROBE_A);
+        return json.replace ("PROBE_SYNTH", DAWBOX_PROBE_SYNTH).replace ("PROBE_B", DAWBOX_PROBE_B).replace ("PROBE_C", DAWBOX_PROBE_C).replace ("PROBE", DAWBOX_PROBE_A);
     }
 
     /** Renders a scenario written as JSON. */
@@ -185,6 +186,7 @@ public:
         latency();
         sidechains();
         sidechainMistakes();
+        instruments();
         sideBySide();
         files();
         mistakes();
@@ -749,6 +751,46 @@ public:
 
             expectFailure (scenario (kick, R"({ "plugins": [ { "path": "PROBE_B", "sidechain": "Kick" } ] })"),
                            R"(master.plugins[0].sidechain is "Kick", but Probe has no sidechain input)");
+        }
+    }
+
+    //==========================================================================
+    void instruments()
+    {
+        beginTest ("An instrument plays on a track with nothing on it, and is told about the transport");
+        {
+            const auto result = play (R"({ "render": { "from": 1, "beats": 1 }, "tracks": [ { "plugins": [ { "path": "PROBE_SYNTH", "params": { "report": "samples" } } ] } ] })");
+            expectSamples (result.audio, 1, 0, beat, [] (int k) { return beat + k; }, 0.0f, "the position");
+            expect (result.warnings.isEmpty(), "and there is nothing to say about it");
+        }
+
+        beginTest ("Audio on an instrument's track is not heard, and the report says so");
+        {
+            const auto result = play (R"({ "tracks": [ { "name": "Synth", "clips": [ { "file": "noise.wav" } ], "plugins": [ { "path": "PROBE_SYNTH" } ] } ] })");
+            expectSilence (result.audio, 0, beat, "an instrument with nothing to play");
+            expect (result.warnings.joinIntoString (" ").contains ("ProbeSynth on Synth takes no audio in"), "a warning mentions it");
+        }
+
+        beginTest ("An instrument with a sidechain input and no other is fed there");
+        {
+            const auto fed = play (tracks (kickAt (1), bassHearing ("sidechainRight", "PROBE_SYNTH")));
+            expectOneBeatOfNoise (fed.audio, 1, 1, beat, "the right side of the sidechain");
+            expect (fed.plugins[0].hasSidechainInput, "the report says it has a sidechain input");
+            expectFailure (tracks (kickAt (1), R"({ "plugins": [ { "path": "PROBE_SYNTH", "sidechain": "Drums" } ] })"), "no track is called that");
+        }
+
+        beginTest ("The parameters JUCE adds to receive MIDI controllers are told apart from the plugin's own");
+        {
+            const auto synth = dawbox::loadPlugin (juce::File (DAWBOX_PROBE_SYNTH), 48000.0, 512);
+            juce::StringArray own;
+
+            for (const auto* parameter : synth->getParameters())
+                if (! dawbox::isMidiController (*parameter))
+                    own.add (parameter->getName (256));
+
+            expectEquals (own.joinIntoString (", "), juce::String ("Gain, Report, Delay, Bypass"));
+            expect (synth->getParameters().size() > 2000, "there are some to tell apart");
+            expectFailure (R"({ "render": { "beats": 1 }, "tracks": [ { "plugins": [ { "path": "PROBE_SYNTH", "params": { "wet": 1 } } ] } ] })", "It has: Gain, Report, Delay, Bypass");
         }
     }
 

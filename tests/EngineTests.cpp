@@ -914,18 +914,28 @@ public:
             }, 0.0f, "thirty-two times round");
         }
 
-        beginTest ("At the end of the loop held notes are let go, and only notes that start inside it come round again");
+        beginTest ("At the end of the loop held notes are let go, and those under way at its start are played from there");
         {
             const juce::String clip = R"({ "notes": [ { "note": 60, "at": 0.5 }, { "note": 64, "at": 1, "length": 0.25 }, { "note": 62, "at": 2.5 } ] })";
             const juce::String looped = R"("blockSize": 441, "loop": [1, 3], "render": { "beats": 7, "tail": 0.25 })";
 
             const auto result = playNotes (clip, looped);
-            expectHeld (result.audio, 0, { { 60, 0.5, 1.5 }, { 64, 1, 1.25 }, { 62, 2.5, 3 }, { 64, 3, 3.25 }, { 62, 4.5, 5 }, { 64, 5, 5.25 }, { 62, 6.5, 7 } },
+            expectHeld (result.audio, 0, { { 60, 0.5, 1.5 }, { 64, 1, 1.25 }, { 62, 2.5, 3 }, { 60, 3, 3.5 }, { 64, 3, 3.25 }, { 62, 4.5, 5 }, { 60, 5, 5.5 }, { 64, 5, 5.25 }, { 62, 6.5, 7 } },
                         "up to the loop's end, then twice round it");
 
             // 62 is let go exactly where the loop jumps, and once more where the render stops.
             expectCounts (playNotes (clip, looped, R"("report": "noteOffs")").audio, 1,
-                          { { 5 * beat / 4, 1 }, { 3 * beat / 2, 1 }, { 3 * beat, 1 }, { 13 * beat / 4, 1 }, { 5 * beat, 1 }, { 21 * beat / 4, 1 }, { 7 * beat, 1 } }, "one note-off for each note");
+                          { { 5 * beat / 4, 1 }, { 3 * beat / 2, 1 }, { 3 * beat, 1 }, { 13 * beat / 4, 1 }, { 7 * beat / 2, 1 }, { 5 * beat, 1 },
+                            { 21 * beat / 4, 1 }, { 11 * beat / 2, 1 }, { 7 * beat, 1 } }, "one note-off for each note");
+        }
+
+        beginTest ("A note held longer than the loop is struck again each time round");
+        {
+            const juce::String clip = R"({ "notes": [ { "note": 60, "length": 8 } ] })";
+            const juce::String looped = R"("blockSize": 441, "loop": [2, 4], "render": { "beats": 8 })";
+
+            expectHeld (playNotes (clip, looped).audio, 0, { { 60, 0, 8 } }, "held throughout");
+            expectCounts (playNotes (clip, looped, R"("report": "messages")").audio, 1, { { 0, 1 }, { 4 * beat, 2 }, { 6 * beat, 2 } }, "let go and struck where the loop jumps");
         }
 
         beginTest ("When the transport stops, held notes are let go and the tail is without them");
@@ -939,11 +949,26 @@ public:
             expectCounts (playNotes (clip, stopped, R"("report": "messages")").audio, 1, { { 0, 1 }, { beat, 1 } }, "one message for each end of it");
         }
 
-        beginTest ("A note that starts before playback does is not played");
+        beginTest ("A note under way where playback starts is played from there to its end, at its velocity");
         {
-            const auto result = playNotes (R"({ "notes": [ { "note": 60, "length": 4 }, { "note": 62, "at": 1, "length": 0.5 }, { "note": 64, "at": 2 } ] })",
-                                           R"("render": { "from": 1, "beats": 3 })");
-            expectHeld (result.audio, 0, { { 62, 0, 0.5 }, { 64, 1, 2 } }, "only those that start after");
+            // At beat 1.5: 60 is under way, 61 ends there, 62 starts there, and
+            // 63 was struck twice, the second time for less long than the first.
+            const juce::String clip = R"({ "notes": [ { "note": 60, "length": 3, "velocity": 37 }, { "note": 61, "at": 0.5 }, { "note": 62, "at": 1.5, "velocity": 1 },
+                                                      { "note": 63, "length": 4 }, { "note": 63, "at": 0.5, "length": 0.5 } ] })";
+            const juce::String fromInside = R"("blockSize": 441, "render": { "from": 1.5, "beats": 3 })";
+
+            const auto result = playNotes (clip, fromInside);
+            expectHeld (result.audio, 0, { { 60, 0, 1.5 }, { 62, 0, 1 } }, "the two that sound there");
+            expectHeld (result.audio, 1, { { 37, 0, 1.5 }, { 1, 0, 1 } }, "their velocities");
+            expectCounts (playNotes (clip, fromInside, R"("report": "messages")").audio, 1, { { 0, 2 }, { beat, 1 }, { 3 * beat / 2, 1 } }, "each struck once and let go once");
+        }
+
+        beginTest ("The same goes for a looped clip, which is under way somewhere in one of its rounds");
+        {
+            const juce::String clip = R"({ "at": 0.5, "length": 9.25, "loop": 2, "notes": [ { "note": 60, "length": 1.5 }, { "note": 64, "at": 1, "length": 4 } ] })";
+
+            expectHeld (playNotes (clip, R"("render": { "from": 5.25, "beats": 1.5 })").audio, 0, { { 60, 0, 0.75 }, { 64, 0.25, 1.25 }, { 60, 1.25, 1.5 } }, "in the third round, before the second note");
+            expectHeld (playNotes (clip, R"("render": { "from": 9.625, "beats": 1 })").audio, 0, { { 60, 0, 0.125 }, { 64, 0, 0.125 } }, "in the last, which the clip's length cuts off");
         }
 
         beginTest ("Notes and controllers come out the same whatever the block size");
@@ -1735,11 +1760,11 @@ public:
             expectSamples (stopped, 0, 0, 1024, [] (int) { return 0; }, 0.0f, "the note is let go");
             expectSamples (stopped, 1, 0, 1024, [] (int) { return 0; }, 0.0f, "and the pedal");
 
-            // Playback carries on from the middle of the first note, which has
-            // already started, so the next to sound is the second.
+            // Playback carries on from the middle of the first note, so the
+            // rest of it is played.
             controller.handle (command (R"({ "do": "play" })"));
             const auto again = pump (controller, beat);
-            expectSamples (again, 0, 0, beat - 1000, [] (int k) { return 1000 + k >= 3 * beat / 4 ? 64 : 0; }, 0.0f, "from where it stopped");
+            expectSamples (again, 0, 0, beat - 1000, [&] (int k) { return heldRoundTheLoop (1000 + k); }, 0.0f, "from where it stopped");
             expectSamples (again, 0, beat - 1000, 1000, [] (int) { return 60; }, 0.0f, "and round again");
             expectSamples (again, 1, 1, beat - 1, [] (int) { return 127; }, 0.0f, "with the pedal down again");
         }
@@ -1753,6 +1778,37 @@ public:
 
             controller.handle (command (R"({ "do": "locate", "beat": 0.6 })"));
             expectSamples (pump (controller, 1024), 0, 0, 1024, [] (int) { return 0; }, 0.0f, "let go");
+        }
+
+        beginTest ("Live: a held note goes on when playback stops and starts, when it is moved, and when its plugin is reloaded or swapped");
+        {
+            // One note over eight bars, going round them.
+            dawbox::Controller controller;
+            controller.handle (opening ("held.json", R"({ "loop": [0, 32], "tracks": [ )"
+                + synthTrack (R"({ "notes": [ { "note": 60, "length": 32, "velocity": 90 } ] })") + " ] }"));
+
+            const auto expectStruck = [&] (const juce::String& what)
+            {
+                const auto played = pump (controller, 1024, 441);
+                expectSamples (played, 0, 0, 1024, [] (int) { return 60; }, 0.0f, what);
+                expectSamples (played, 1, 0, 1024, [] (int) { return 90; }, 0.0f, what + ", at its velocity");
+            };
+
+            controller.handle (command (R"({ "do": "play" })"));
+            expectStruck ("from the start");
+            controller.handle (command (R"({ "do": "stop" })"));
+            expectSamples (pump (controller, 512), 0, 0, 512, [] (int) { return 0; }, 0.0f, "let go at the stop");
+            controller.handle (command (R"({ "do": "play" })"));
+            expectStruck ("played again, from where it stopped");
+            controller.handle (command (R"({ "do": "locate", "beat": 17.3 })"));
+            expectStruck ("moved");
+            controller.handle (command (R"({ "do": "reloadPlugins" })"));
+            expectStruck ("reloaded");
+            controller.handle (command (R"({ "do": "addPlugin", "track": 0, "path": "PROBE_SYNTH" })"));
+            controller.handle (command (R"({ "do": "removePlugin", "track": 0, "slot": 0 })"));
+            expectStruck ("swapped");
+            controller.handle (command (R"({ "do": "setTempo", "tempo": 90 })"));
+            expectStruck ("at another tempo");
         }
 
         beginTest ("Live: notes carry on when the session changes, and at a new sample rate");

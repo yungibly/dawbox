@@ -2,7 +2,8 @@
 //
 // Each test renders a small scenario and checks the audio that comes out,
 // usually sample by sample. Most of them go through Probe (probe/Probe.cpp), a
-// VST3 that writes what its host tells it into its right channel.
+// VST3 that writes what its host tells it into its right channel, or through
+// ProbeSynth, an instrument that writes the notes it is holding.
 //
 // Unless a scenario says otherwise it is 48 kHz at 120 bpm, which makes a beat
 // exactly 24,000 samples.
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 
 namespace
 {
@@ -85,10 +87,11 @@ public:
 
     //==========================================================================
     /** Fills in the paths of the three builds of the probe plugin. PROBE has a
-        stereo sidechain input, PROBE_B has none, PROBE_C has a mono one. */
+        stereo sidechain input, PROBE_B has none, PROBE_C has a mono one.
+        PROBE_SYNTH is the instrument. */
     static juce::String withProbes (const juce::String& json)
     {
-        return json.replace ("PROBE_B", DAWBOX_PROBE_B).replace ("PROBE_C", DAWBOX_PROBE_C).replace ("PROBE", DAWBOX_PROBE_A);
+        return json.replace ("PROBE_SYNTH", DAWBOX_PROBE_SYNTH).replace ("PROBE_B", DAWBOX_PROBE_B).replace ("PROBE_C", DAWBOX_PROBE_C).replace ("PROBE", DAWBOX_PROBE_A);
     }
 
     /** Renders a scenario written as JSON. */
@@ -185,6 +188,10 @@ public:
         latency();
         sidechains();
         sidechainMistakes();
+        notes();
+        controllers();
+        instruments();
+        noteMistakes();
         sideBySide();
         files();
         mistakes();
@@ -192,6 +199,7 @@ public:
         liveMixer();
         liveChanges();
         liveSidechains();
+        liveNotes();
         rebuiltPlugins();
         copiesLoadedFrom();
         savingAndReopening();
@@ -753,6 +761,485 @@ public:
     }
 
     //==========================================================================
+    // Notes and controllers. ProbeSynth writes the numbers of the notes it is
+    // holding into the left channel, added together, and into the right their
+    // velocities, or whatever its Report parameter chooses.
+
+    /** A track of these clips, played by ProbeSynth. `rest` is added to the track as written. */
+    static juce::String synthTrack (const juce::String& clips, const juce::String& params = {}, const juce::String& rest = {})
+    {
+        return R"({ "name": "Synth", )" + rest + R"( "clips": [ )" + clips + R"( ],
+            "plugins": [ { "path": "PROBE_SYNTH", "params": { )" + params + " } } ] }";
+    }
+
+    /** The same, as the only track of a scenario. */
+    dawbox::RenderResult playNotes (const juce::String& clips, const juce::String& scenarioRest, const juce::String& params = {}) const
+    {
+        return play ("{ " + scenarioRest + R"(, "tracks": [ )" + synthTrack (clips, params) + " ] }");
+    }
+
+    /** ProbeSynth playing nothing but these controllers, with one of them written into its right channel. */
+    dawbox::RenderResult playControllers (const juce::String& lanes, const juce::String& report, const juce::String& scenarioRest) const
+    {
+        return play ("{ " + scenarioRest + R"(, "tracks": [ )"
+                     + synthTrack ({}, R"("report": ")" + report + R"(")", R"("controllers": { )" + lanes + " },") + " ] }");
+    }
+
+    struct Held
+    {
+        int value;
+        double from, to;  // in beats of the result
+    };
+
+    /** Checks a whole channel: at every sample, the sum of the values of the notes held there. */
+    void expectHeld (const juce::AudioBuffer<float>& audio, int channel, const std::vector<Held>& held, const juce::String& what)
+    {
+        expectSamples (audio, channel, 0, audio.getNumSamples(), [&] (int k)
+        {
+            int sum = 0;
+
+            for (const auto& note : held)
+                sum += k >= std::llround (note.from * beat) && k < std::llround (note.to * beat) ? note.value : 0;
+
+            return sum;
+        }, 0.0f, what);
+    }
+
+    /** Checks a whole channel: these counts at these samples, and nothing anywhere else. */
+    void expectCounts (const juce::AudioBuffer<float>& audio, int channel, const std::map<int, int>& counts, const juce::String& what)
+    {
+        expectSamples (audio, channel, 0, audio.getNumSamples(), [&] (int k)
+        {
+            const auto found = counts.find (k);
+            return found != counts.end() ? found->second : 0;
+        }, 0.0f, what);
+    }
+
+    void notes()
+    {
+        beginTest ("A note is held from its start to its end, to the sample, at its velocity");
+        {
+            // The odd block size puts both ends of the note inside blocks.
+            const auto result = playNotes (R"({ "at": 0.5, "notes": [ { "note": 60, "at": 0.1, "length": 0.35, "velocity": 37 } ] })",
+                                           R"("blockSize": 441, "render": { "beats": 2 })");
+
+            expectHeld (result.audio, 0, { { 60, 0.6, 0.95 } }, "the note");
+            expectHeld (result.audio, 1, { { 37, 0.6, 0.95 } }, "its velocity");
+        }
+
+        beginTest ("A note can be named or numbered, and what is left out has a default");
+        {
+            const auto result = playNotes (R"({ "notes": [ { "note": "C3" }, { "note": 61, "at": 1 }, { "note": "C#3", "at": 2 }, { "note": "Db3", "at": 3 },
+                { "note": "C-2", "at": 4 }, { "note": "G8", "at": 5 }, { "note": "b2", "at": 6 }, { "note": "Bb-1", "at": 7 }, { "note": "Cb3", "at": 8 } ] })",
+                                           R"("render": { "beats": 10 })");
+
+            expectHeld (result.audio, 0, { { 60, 0, 1 }, { 61, 1, 4 }, { 0, 4, 5 }, { 127, 5, 6 }, { 59, 6, 7 }, { 22, 7, 8 }, { 59, 8, 9 } }, "the notes, a beat each");
+            expectHeld (result.audio, 1, { { 100, 0, 9 } }, "at velocity 100");
+        }
+
+        beginTest ("Notes sound together, and each ends at its own time");
+        {
+            const auto result = playNotes (R"({ "notes": [ { "note": 60, "length": 2 }, { "note": 64, "at": 0.5 } ] }, { "at": 1, "notes": [ { "note": 67, "length": 2 } ] })",
+                                           R"("render": { "beats": 4 })");
+
+            expectHeld (result.audio, 0, { { 60, 0, 2 }, { 64, 0.5, 1.5 }, { 67, 1, 3 } }, "three notes from two clips");
+        }
+
+        beginTest ("A note that starts while the same one is held ends it, and is not cut off by its end");
+        {
+            const juce::String clip = R"({ "notes": [ { "note": 60, "length": 2 }, { "note": 60, "at": 1, "length": 1.5, "velocity": 50 } ] })";
+            const juce::String threeBeats = R"("render": { "beats": 3 })";
+
+            const auto result = playNotes (clip, threeBeats);
+            expectHeld (result.audio, 0, { { 60, 0, 2.5 } }, "held to the end of the second");
+            expectHeld (result.audio, 1, { { 100, 0, 1 }, { 50, 1, 2.5 } }, "which takes over at its own velocity");
+
+            expectCounts (playNotes (clip, threeBeats, R"("report": "noteOns")").audio, 1, { { 0, 1 }, { beat, 1 } }, "the note-ons");
+            expectCounts (playNotes (clip, threeBeats, R"("report": "noteOffs")").audio, 1, { { beat, 1 }, { 5 * beat / 2, 1 } }, "the note-offs");
+        }
+
+        beginTest ("A note that ends where the same one starts is let go before it is pressed again, whichever is written first");
+        {
+            const juce::String clip = R"({ "notes": [ { "note": 60, "at": 1 }, { "note": 60 } ] })";
+
+            expectHeld (playNotes (clip, R"("render": { "beats": 3 })").audio, 0, { { 60, 0, 2 } }, "both notes");
+            expectCounts (playNotes (clip, R"("render": { "beats": 3 })", R"("report": "messages")").audio, 1,
+                          { { 0, 1 }, { beat, 2 }, { 2 * beat, 1 } }, "the messages");
+        }
+
+        beginTest ("A note that ends where another starts is let go first, so a melody never has two keys down");
+        {
+            const auto result = playNotes (R"({ "notes": [ { "note": 67 }, { "note": 60, "at": 1 }, { "note": 72, "at": 2 } ] })", R"("tempo": 120)", R"("report": "keysDown")");
+            expectSamples (result.audio, 1, 0, 3 * beat, [] (int) { return 1; }, 0.0f, "three notes in a row");
+        }
+
+        beginTest ("Without a length, a clip of notes ends with the last of them, and so does the render");
+        {
+            const auto result = playNotes (R"({ "at": 1, "notes": [ { "note": 60, "length": 2.5 }, { "note": 64, "at": 1 } ] })", R"("tempo": 120)");
+            expectEquals (result.audio.getNumSamples(), 7 * beat / 2);
+            expectHeld (result.audio, 0, { { 60, 1, 3.5 }, { 64, 2, 3 } }, "the notes");
+        }
+
+        beginTest ("A clip's length cuts its notes off");
+        {
+            const juce::String clip = R"({ "at": 1, "length": 2, "notes": [ { "note": 60, "at": 1, "length": 4 }, { "note": 64, "at": 2 } ] })";
+
+            expectEquals (playNotes (clip, R"("tempo": 120)").audio.getNumSamples(), 3 * beat, "the render ends with the clip");
+            expectHeld (playNotes (clip, R"("render": { "beats": 5 })").audio, 0, { { 60, 2, 3 } }, "nothing sounds past it");
+        }
+
+        beginTest ("A looped clip of notes goes round every so many beats, for its length and no longer");
+        {
+            const juce::String pattern = R"("loop": 2, "notes": [ { "note": 60, "length": 0.5 }, { "note": 64, "at": 1.5 } ] })";
+
+            const auto result = playNotes (R"({ "at": 1, "length": 5, )" + pattern, R"("blockSize": 441, "render": { "beats": 8 })");
+            expectHeld (result.audio, 0, { { 60, 1, 1.5 }, { 64, 2.5, 3 }, { 60, 3, 3.5 }, { 64, 4.5, 5 }, { 60, 5, 5.5 } }, "two and a half times round");
+
+            const auto forever = playNotes ("{ " + pattern, R"("render": { "from": 100, "beats": 4 })");
+            expectHeld (forever.audio, 0, { { 60, 0, 0.5 }, { 64, 1.5, 2 }, { 60, 2, 2.5 }, { 64, 3.5, 4 } }, "still going round at beat 100");
+        }
+
+        beginTest ("A looped clip never drifts, at a tempo where a beat is not a whole number of samples");
+        {
+            const auto samplesPerBeat = 48000.0 * 60.0 / 97.0;
+            const auto result = playNotes (R"({ "loop": 0.75, "notes": [ { "note": 60, "length": 0.5 } ] })", R"("tempo": 97, "blockSize": 441, "render": { "beats": 24 })");
+
+            expectSamples (result.audio, 0, 0, result.audio.getNumSamples(), [&] (int k)
+            {
+                for (int pass = juce::jmax (0, static_cast<int> (k / samplesPerBeat / 0.75) - 1); pass < 32; ++pass)
+                    if (k < std::llround ((pass + 1) * 0.75 * samplesPerBeat))
+                        return k >= std::llround (pass * 0.75 * samplesPerBeat) && k < std::llround ((pass * 0.75 + 0.5) * samplesPerBeat) ? 60 : 0;
+
+                return 0;
+            }, 0.0f, "thirty-two times round");
+        }
+
+        beginTest ("At the end of the loop held notes are let go, and only notes that start inside it come round again");
+        {
+            const juce::String clip = R"({ "notes": [ { "note": 60, "at": 0.5 }, { "note": 64, "at": 1, "length": 0.25 }, { "note": 62, "at": 2.5 } ] })";
+            const juce::String looped = R"("blockSize": 441, "loop": [1, 3], "render": { "beats": 7, "tail": 0.25 })";
+
+            const auto result = playNotes (clip, looped);
+            expectHeld (result.audio, 0, { { 60, 0.5, 1.5 }, { 64, 1, 1.25 }, { 62, 2.5, 3 }, { 64, 3, 3.25 }, { 62, 4.5, 5 }, { 64, 5, 5.25 }, { 62, 6.5, 7 } },
+                        "up to the loop's end, then twice round it");
+
+            // 62 is let go exactly where the loop jumps, and once more where the render stops.
+            expectCounts (playNotes (clip, looped, R"("report": "noteOffs")").audio, 1,
+                          { { 5 * beat / 4, 1 }, { 3 * beat / 2, 1 }, { 3 * beat, 1 }, { 13 * beat / 4, 1 }, { 5 * beat, 1 }, { 21 * beat / 4, 1 }, { 7 * beat, 1 } }, "one note-off for each note");
+        }
+
+        beginTest ("When the transport stops, held notes are let go and the tail is without them");
+        {
+            const juce::String clip = R"({ "notes": [ { "note": 60, "length": 8 }, { "note": 64, "at": 2 } ] })";
+            const juce::String stopped = R"("blockSize": 441, "render": { "beats": 1, "tail": 1 })";
+
+            const auto result = playNotes (clip, stopped);
+            expectEquals (result.audio.getNumSamples(), 3 * beat);
+            expectHeld (result.audio, 0, { { 60, 0, 1 } }, "held until the stop");
+            expectCounts (playNotes (clip, stopped, R"("report": "messages")").audio, 1, { { 0, 1 }, { beat, 1 } }, "one message for each end of it");
+        }
+
+        beginTest ("A note that starts before playback does is not played");
+        {
+            const auto result = playNotes (R"({ "notes": [ { "note": 60, "length": 4 }, { "note": 62, "at": 1, "length": 0.5 }, { "note": 64, "at": 2 } ] })",
+                                           R"("render": { "from": 1, "beats": 3 })");
+            expectHeld (result.audio, 0, { { 62, 0, 0.5 }, { 64, 1, 2 } }, "only those that start after");
+        }
+
+        beginTest ("Notes and controllers come out the same whatever the block size");
+        {
+            const auto scenario = [] (int blockSize, const juce::String& report)
+            {
+                return R"({ "tempo": 97, "loop": [0.7, 3.1], "render": { "beats": 6, "tail": 0.1 }, "blockSize": )" + juce::String (blockSize) + R"(, "tracks": [ )"
+                     + synthTrack (R"({ "loop": 0.9, "notes": [ { "note": 60, "length": 0.3 }, { "note": 60, "at": 0.2, "length": 0.4 }, { "note": 64, "at": 0.5, "length": 0.4 } ] },
+                                      { "at": 1.3, "notes": [ { "note": 67, "length": 3 } ] })",
+                                   R"("delay": "100", "report": ")" + report + R"(")",
+                                   R"("controllers": { "pitchBend": [[0, -1], [2, 1], [2, 0]], "1": [[1, 0], [1.5, 127]], "64": [[0, 127], [1.1, 0]] },)") + " ] }";
+            };
+
+            for (const auto& report : { "input", "messages", "bend", "pedal" })
+            {
+                const auto expected = play (scenario (512, report));
+                expect (expected.audio.getMagnitude (1, 0, expected.audio.getNumSamples()) > 0.0f, "there is something to compare");
+
+                for (const auto blockSize : { 31, 441, 8192 })
+                {
+                    const auto result = play (scenario (blockSize, report));
+
+                    for (int channel = 0; channel < 2; ++channel)
+                        expectSamples (result.audio, channel, 0, expected.audio.getNumSamples(), [&] (int k) { return expected.audio.getSample (channel, k); },
+                                       0.0f, juce::String (report) + " in blocks of " + juce::String (blockSize));
+                }
+            }
+        }
+
+        beginTest ("A scenario with notes and controllers written back out reads the same");
+        {
+            const auto original = dawbox::Scenario::parse (withProbes (R"({ "loop": [0, 2], "render": { "beats": 6, "tail": 0.1 }, "tracks": [ )"
+                + synthTrack (R"({ "at": 0.25, "length": 1.5, "loop": 0.5, "notes": [ { "note": "Bb-1", "at": 0.25, "length": 0.125, "velocity": 1 }, { "note": 60 } ] },
+                                 { "notes": [ { "note": "G8", "length": 0.5 } ] }, { "file": "noise.wav" })",
+                              R"("report": "bend")",
+                              R"("controllers": { "pitchBend": [[0, -0.25], [1, 0.75], [1, 0]], "pressure": [[0, 3]], "64": [[0, 127], [1, 0]] },)") + " ] }"), folder);
+
+            const auto written = original.toJson (folder);
+            const auto reread = dawbox::Scenario::parse (written, folder);
+
+            expect (written.contains ("\"note\": \"A#-1\"") && written.contains ("\"loop\": 0.5"), "the notes are written");
+            expect (written.contains ("\"pitchBend\"") && written.contains ("\"pressure\"") && written.contains ("\"64\""), "and the controllers");
+            expectEquals (reread.toJson (folder), written, "writing it again changes nothing");
+
+            const auto first = dawbox::render (original);
+            const auto second = dawbox::render (reread);
+            expect (first.audio.getMagnitude (0, 0, first.audio.getNumSamples()) > 100.0f, "it plays");
+
+            for (int channel = 0; channel < 2; ++channel)
+                expectSamples (second.audio, channel, 0, first.audio.getNumSamples(), [&] (int k) { return first.audio.getSample (channel, k); }, 0.0f, "renders identically");
+        }
+    }
+
+    void controllers()
+    {
+        beginTest ("A controller moves in a straight line between points, and holds before the first and after the last");
+        {
+            // It is looked at every 64 samples. Both points fall on one of those.
+            const auto result = playControllers (R"("1": [[1, 20], [2, 127]])", "modWheel", R"("blockSize": 441, "render": { "beats": 3 })");
+
+            expectSamples (result.audio, 1, 0, 3 * beat, [] (int k)
+            {
+                const auto place = juce::jlimit (0.0, 1.0, (k / 64 * 64 - beat) / static_cast<double> (beat));
+                return std::round (20.0 + 107.0 * place);
+            }, 0.0f, "the mod wheel");
+        }
+
+        beginTest ("Two points on one beat make a controller jump, on that very sample");
+        {
+            // Sample 2400 is not one of every 64.
+            const auto result = playControllers (R"("1": [[0.1, 10], [0.1, 90]])", "modWheel", R"("blockSize": 441, "render": { "beats": 1 })");
+            expectSamples (result.audio, 1, 0, beat, [] (int k) { return k < 2400 ? 10 : 90; }, 0.0f, "the jump");
+        }
+
+        beginTest ("The pitch bend goes from -1 to 1, and pressure is a controller too");
+        {
+            const juce::String lanes = R"("pitchBend": [[0, 0], [1, 0], [1, 1], [2, 1], [2, -1]], "pressure": [[0, 5], [1, 5], [1, 127]])";
+
+            expectSamples (playControllers (lanes, "bend", R"("render": { "beats": 3 })").audio, 1, 0, 3 * beat,
+                           [] (int k) { return k < beat ? 8192 : k < 2 * beat ? 16383 : 0; }, 0.0f, "the middle, all the way up, all the way down");
+            expectSamples (playControllers (lanes, "pressure", R"("render": { "beats": 3 })").audio, 1, 0, 3 * beat,
+                           [] (int k) { return k < beat ? 5 : 127; }, 0.0f, "the pressure");
+        }
+
+        beginTest ("A pedal jumps at each point instead of moving between them, and comes up when the transport stops");
+        {
+            // It is sent one sample late: see the next test.
+            const auto result = playControllers (R"("64": [[0, 127], [1.5, 0], [2, 100]])", "pedal", R"("render": { "beats": 3, "tail": 0.5 })");
+            expectSamples (result.audio, 1, 0, 4 * beat, [] (int k) { return k < 1 ? -1 : k <= 3 * beat / 2 ? 127 : k <= 2 * beat ? 0 : k < 3 * beat ? 100 : 0; },
+                           0.0f, "the pedal");
+        }
+
+        beginTest ("A pedal goes down after the notes that end there, also where the loop goes back to its start");
+        {
+            // Blocks of one sample, for a moment, to carry it over a block's end.
+            for (const auto blockSize : { 1, 441 })
+            {
+                const auto scenario = [&] (const juce::String& report)
+                {
+                    return R"({ "tempo": 960, "blockSize": )" + juce::String (blockSize) + R"(, "loop": [0, 2], "render": { "beats": 4 }, "tracks": [ )"
+                         + synthTrack (R"({ "notes": [ { "note": 60 }, { "note": 62, "at": 1 } ] })", R"("report": ")" + report + R"(")",
+                                       R"("controllers": { "64": [[0, 127], [0.5, 0], [1, 127], [1.5, 0]] },)") + " ] }";
+                };
+
+                // At this tempo a beat is 3000 samples.
+                expectCounts (play (scenario ("noteOffs")).audio, 1, { { 3000, 1 }, { 6000, 1 }, { 9000, 1 } }, "the notes end");
+                expectSamples (play (scenario ("pedal")).audio, 1, 1, 11999, [] (int k) { return (k - 1) % 3000 < 1500 ? 127 : 0; }, 0.0f, "the pedal, a sample later");
+            }
+        }
+
+        beginTest ("Controllers other than pedals stay where they are when the transport stops");
+        {
+            const auto result = playControllers (R"("1": [[0, 40]])", "modWheel", R"("render": { "beats": 1, "tail": 0.5 })");
+            expectSamples (result.audio, 1, 0, 2 * beat, [] (int) { return 40; }, 0.0f, "the mod wheel");
+        }
+
+        beginTest ("Playback that starts in the middle starts with every controller where it should be");
+        {
+            const auto result = playControllers (R"("1": [[0, 0], [4, 100]])", "modWheel", R"("render": { "from": 1, "beats": 1 })");
+            expectSamples (result.audio, 1, 0, 1, [] (int) { return 25; }, 0.0f, "the first sample");
+        }
+
+        beginTest ("Controllers follow the transport round the loop, and are sent only when they change");
+        {
+            const juce::String lanes = R"("1": [[0, 10], [1, 10], [1, 80]], "11": [[0, 64]])";
+            const juce::String looped = R"("blockSize": 441, "loop": [0, 2], "render": { "beats": 6 })";
+
+            expectSamples (playControllers (lanes, "modWheel", looped).audio, 1, 0, 6 * beat, [] (int k) { return k % (2 * beat) < beat ? 10 : 80; }, 0.0f, "three times round");
+            expectCounts (playControllers (lanes, "messages", looped).audio, 1,
+                          { { 0, 2 }, { beat, 1 }, { 2 * beat, 1 }, { 3 * beat, 1 }, { 4 * beat, 1 }, { 5 * beat, 1 } }, "the messages");
+        }
+
+        beginTest ("A controller on the same sample as a note reaches the plugin with it");
+        {
+            const auto result = play (R"({ "render": { "beats": 2 }, "tracks": [ )"
+                                      + synthTrack (R"({ "at": 0.3, "notes": [ { "note": 60 } ] })", R"("report": "modWheel")", R"("controllers": { "1": [[0.3, 0], [0.3, 99]] },)") + " ] }");
+
+            expectHeld (result.audio, 0, { { 60, 0.3, 1.3 } }, "the note");
+            expectHeld (result.audio, 1, { { 99, 0.3, 2 } }, "the controller");
+        }
+    }
+
+    void instruments()
+    {
+        const juce::String clip = R"({ "at": 0.5, "notes": [ { "note": 60 } ] })";
+
+        beginTest ("Notes go to the first plugin on the track that takes MIDI, and the plugins after it work on its sound");
+        {
+            const auto result = play (R"({ "render": { "beats": 2 }, "tracks": [ { "gain": -6.0206, "clips": [ )" + clip + R"( ], "plugins": [
+                { "path": "PROBE" }, { "path": "PROBE_SYNTH" }, { "path": "PROBE", "params": { "gain": 0.5 } } ] } ] })");
+
+            expectSamples (result.audio, 0, 0, 2 * beat, [] (int k) { return k >= beat / 2 && k < 3 * beat / 2 ? 15.0f : 0.0f; }, 1.0e-4f, "halved by the plugin and again by the fader");
+            expectEquals (static_cast<int> (result.plugins.size()), 3);
+            expect (! result.plugins[0].playsMidi && result.plugins[1].playsMidi && ! result.plugins[2].playsMidi, "the report says which plugin plays them");
+        }
+
+        beginTest ("Only one plugin is sent the notes, and an instrument after it is heard in its place");
+        {
+            const auto result = play (R"({ "render": { "beats": 2 }, "tracks": [ { "name": "Keys", "clips": [ )" + clip + R"( ], "plugins": [
+                { "path": "PROBE_SYNTH" }, { "path": "PROBE_SYNTH" } ] } ] })");
+
+            expectSilence (result.audio, 0, 2 * beat, "the second instrument, which has nothing to play");
+            expect (result.warnings.joinIntoString (" ").contains ("ProbeSynth on Keys takes no audio in"), "a warning mentions it");
+        }
+
+        beginTest ("Audio on an instrument's track is not heard, and the report says so");
+        {
+            const auto result = play (R"({ "render": { "beats": 2 }, "tracks": [ )" + synthTrack (clip + R"(, { "file": "noise.wav" })") + " ] }");
+            expectHeld (result.audio, 0, { { 60, 0.5, 1.5 } }, "the note alone");
+            expect (result.warnings.joinIntoString (" ").contains ("ProbeSynth on Synth takes no audio in"), "a warning mentions it");
+
+            expect (playNotes (clip, R"("tempo": 120)").warnings.isEmpty(), "with only notes there is nothing to say");
+        }
+
+        beginTest ("An instrument is told about the transport, and tracks of notes and of audio line up");
+        {
+            const auto position = playNotes (clip, R"("render": { "from": 1, "beats": 1 })", R"("report": "samples")");
+            expectSamples (position.audio, 1, 0, beat, [] (int k) { return beat + k; }, 0.0f, "the position");
+
+            // The noise waits for the instrument, which answers 100 samples late.
+            const auto result = play (R"({ "blockSize": 441, "render": { "beats": 2 }, "tracks": [ )" + synthTrack (clip, R"("delay": "100")", R"("pan": -1,)")
+                                      + R"(, { "pan": 1, "clips": [ { "file": "noise.wav", "at": 0.5 } ] } ] })");
+
+            expectEquals (result.latencySamples, 100);
+            expectHeld (result.audio, 0, { { 60, 0.5, 1.5 } }, "the note, on the left");
+            expectOneBeatOfNoise (result.audio, 1, 1, beat / 2, "the noise, on the right");
+        }
+
+        beginTest ("Notes wait for the sound that reaches their plugin late");
+        {
+            // Through a loop, so that what waits is carried over the jump.
+            const auto result = play (R"({ "blockSize": 441, "loop": [0, 1], "render": { "beats": 3, "tail": 0.1 }, "tracks": [ { "clips": [ { "notes": [ { "note": 60, "at": 0.5 } ] } ],
+                "plugins": [ { "path": "PROBE", "params": { "delay": "700" } }, { "path": "PROBE_SYNTH", "params": { "delay": "50" } } ] } ] })");
+
+            expectEquals (result.latencySamples, 750);
+            expectHeld (result.audio, 0, { { 60, 0.5, 1 }, { 60, 1.5, 2 }, { 60, 2.5, 3 } }, "each where it is written");
+        }
+
+        beginTest ("An instrument with a sidechain input and no other is fed there, lined up with its notes");
+        {
+            for (const auto kickLate : { 0, 100 })
+            {
+                const auto result = play (R"({ "blockSize": 441, "render": { "beats": 3 }, "tracks": [
+                    { "name": "Kick", "gain": -120, "clips": [ { "file": "noise.wav", "at": 1 } ], "plugins": [ { "path": "PROBE", "params": { "delay": ")" + juce::String (kickLate) + R"(" } } ] },
+                    { "clips": [ )" + clip + R"( ], "plugins": [ { "path": "PROBE_SYNTH", "sidechain": "Kick", "params": { "report": "sidechainRight", "delay": "50" } } ] } ] })");
+
+                expectEquals (result.latencySamples, kickLate + 50);
+                expectHeld (result.audio, 0, { { 60, 0.5, 1.5 } }, "the note, with Kick " + juce::String (kickLate) + " late");
+                expectOneBeatOfNoise (result.audio, 1, 1, beat, "the sidechain, with Kick " + juce::String (kickLate) + " late");
+                expect (result.plugins[1].hasSidechainInput, "the report says it has a sidechain input");
+            }
+
+            const auto unfed = playNotes (clip, R"("render": { "beats": 2 })", R"("report": "sidechainRight")");
+            expectHeld (unfed.audio, 0, { { 60, 0.5, 1.5 } }, "the note");
+            expectSamples (unfed.audio, 1, 0, 2 * beat, [] (int) { return 0.0f; }, 0.0f, "nothing arrives without one");
+        }
+
+        beginTest ("The parameters JUCE adds to receive MIDI controllers are told apart from the plugin's own");
+        {
+            const auto synth = dawbox::loadPlugin (juce::File (DAWBOX_PROBE_SYNTH), 48000.0, 512);
+            juce::StringArray own;
+
+            for (const auto* parameter : synth->getParameters())
+                if (! dawbox::isMidiController (*parameter))
+                    own.add (parameter->getName (256));
+
+            expectEquals (own.joinIntoString (", "), juce::String ("Gain, Report, Delay, Bypass"));
+            expect (synth->getParameters().size() > 2000, "there are some to tell apart");
+            expectFailure (R"({ "render": { "beats": 1 }, "tracks": [ )" + synthTrack ({}, R"("wet": 1)") + " ] }", "It has: Gain, Report, Delay, Bypass");
+        }
+    }
+
+    void noteMistakes()
+    {
+        const auto oneNote = [] (const juce::String& settings) { return R"({ "tracks": [ )" + synthTrack ("{ \"notes\": [ { " + settings + " } ] }") + " ] }"; };
+        const auto oneClip = [] (const juce::String& settings) { return R"({ "render": { "beats": 1 }, "tracks": [ )" + synthTrack ("{ " + settings + " }") + " ] }"; };
+        const auto lanes = [] (const juce::String& settings) { return R"({ "render": { "beats": 1 }, "tracks": [ )" + synthTrack ({}, {}, R"("controllers": { )" + settings + " },") + " ] }"; };
+
+        beginTest ("Mistakes about notes are explained, naming the setting");
+        {
+            for (const auto& name : { "", "H3", "C", "3", "C3b", "C##3", "C3.5", "C+3", "C 3", "do" })
+                expectFailure (oneNote (R"("note": ")" + juce::String (name) + R"(")"),
+                               R"(tracks[0].clips[0].notes[0].note is ")" + juce::String (name) + R"(", which is not a note)");
+
+            expectFailure (oneNote (R"("note": "G#8")"), "notes go from C-2 to G8");
+            expectFailure (oneNote (R"("note": "Cb-2")"), "notes go from C-2 to G8");
+            expectFailure (oneNote (R"("note": 128)"), "tracks[0].clips[0].notes[0].note is 128; it must be between 0 and 127");
+            expectFailure (oneNote (R"("note": 60.5)"), "tracks[0].clips[0].notes[0].note must be a whole number");
+            expectFailure (oneNote (R"("at": 1)"), R"(tracks[0].clips[0].notes[0] needs "note")");
+            expectFailure (oneNote (R"("note": 60, "start": 1)"), R"(tracks[0].clips[0].notes[0] has a setting dawbox doesn't know: "start")");
+            expectFailure (oneNote (R"("note": 60, "at": -1)"), "tracks[0].clips[0].notes[0].at");
+            expectFailure (oneNote (R"("note": 60, "length": 0)"), "tracks[0].clips[0].notes[0].length");
+            expectFailure (oneNote (R"("note": 60, "velocity": 0)"), "tracks[0].clips[0].notes[0].velocity is 0; it must be between 1 and 127");
+        }
+
+        beginTest ("Mistakes about clips of notes are explained");
+        {
+            expectFailure (oneClip (R"("at": 1)"), R"(tracks[0].clips[0] needs "file", for a clip of audio, or "notes")");
+            expectFailure (oneClip (R"("file": "noise.wav", "notes": [ { "note": 60 } ])"), R"(tracks[0].clips[0] has both "file" and "notes")");
+            expectFailure (oneClip (R"("notes": [])"), "tracks[0].clips[0].notes needs at least one note");
+            expectFailure (oneClip (R"("notes": [ 60 ])"), "tracks[0].clips[0].notes[0] must be an object");
+            expectFailure (oneClip (R"("notes": [ { "note": 60 } ], "loop": true)"), "tracks[0].clips[0].loop must be a number for a clip of notes");
+            expectFailure (oneClip (R"("notes": [ { "note": 60 } ], "loop": 0)"), "tracks[0].clips[0].loop");
+            expectFailure (oneClip (R"("notes": [ { "note": 60 } ], "loop": 0.00001)"), "tracks[0].clips[0].loop is shorter than one sample");
+            expectFailure (oneClip (R"("notes": [ { "note": 60 }, { "note": 60, "at": 4 } ], "loop": 4)"), "tracks[0].clips[0].notes[1].at is 4, but the clip goes round every 4 beats");
+            expectFailure (oneClip (R"("file": "noise.wav", "loop": 4)"), "tracks[0].clips[0].loop must be true or false");
+
+            expectFailure (R"({ "tracks": [ )" + synthTrack (R"({ "loop": 4, "notes": [ { "note": 60 } ] })") + " ] }", "render.beats is needed: a looped clip");
+        }
+
+        beginTest ("Notes and controllers with nothing on the track to play them are refused");
+        {
+            const juce::String clips = R"("clips": [ { "file": "noise.wav" }, { "notes": [ { "note": 60 } ] } ])";
+
+            expectFailure (R"({ "tracks": [ { "name": "Keys", )" + clips + " } ] }", "tracks[0].clips[1].notes has nothing to play it: Keys has no plugins");
+            expectFailure (R"({ "tracks": [ { "name": "Keys", )" + clips + R"(, "plugins": [ { "path": "PROBE" }, { "path": "PROBE_B" } ] } ] })",
+                           "tracks[0].clips[1].notes has nothing to play it: no plugin on Keys takes MIDI. It has: Probe, Probe");
+            expectFailure (R"({ "render": { "beats": 1 }, "tracks": [ { "controllers": { "1": [[0, 0]] } } ] })", "tracks[0].controllers has nothing to play it");
+        }
+
+        beginTest ("Mistakes about controllers are explained");
+        {
+            for (const auto& name : { "120", "128", "129", "-1", "01", "modWheel", "bend" })
+                expectFailure (lanes ("\"" + juce::String (name) + "\": [[0, 0]]"), R"(tracks[0].controllers has ")" + juce::String (name) + R"(", which is not a controller)");
+
+            expectFailure (lanes (R"("1": [[0, 128]])"), "tracks[0].controllers.1[0] (the value) is 128; it must be between 0 and 127");
+            expectFailure (lanes (R"("1": [[0, 0.5]])"), "tracks[0].controllers.1[0] (the value) must be a whole number");
+            expectFailure (lanes (R"("1": [[0, "64"]])"), "tracks[0].controllers.1[0] (the value) must be a number");
+            expectFailure (lanes (R"("pressure": [[0, -1]])"), "tracks[0].controllers.pressure[0] (the value)");
+            expectFailure (lanes (R"("pitchBend": [[0, 0], [1, 2]])"), "tracks[0].controllers.pitchBend[1] (the value) is 2; it must be between -1 and 1");
+            expectFailure (lanes (R"("pitchBend": [])"), "tracks[0].controllers.pitchBend needs at least one point");
+            expectFailure (R"({ "master": { "controllers": { "1": [[0, 0]] } } })", R"(master has a setting dawbox doesn't know: "controllers")");
+        }
+    }
+
+    //==========================================================================
     void sideBySide()
     {
         beginTest ("Two builds of one plugin, same name and ID, run side by side");
@@ -1217,6 +1704,122 @@ public:
             expectEquals (state["tracks"][0]["name"].toString(), juce::String ("noise"));
             expectEquals (state["tracks"][1]["name"].toString(), juce::String ("noise 2"));
             expectEquals (state["tracks"][2]["name"].toString(), juce::String ("noise 3"));
+        }
+    }
+
+    // A half-beat note at the start of a one-beat loop and another held past
+    // its end, with the pedal down throughout.
+    const juce::String notesScenario = R"({ "loop": [0, 1], "tracks": [ )" + synthTrack (R"({ "notes": [ { "note": 60, "length": 0.5 }, { "note": 64, "at": 0.75 } ] })",
+        R"("report": "pedal")", R"("controllers": { "64": [[0, 127]] },)") + " ] }";
+
+    void liveNotes()
+    {
+        const auto heldRoundTheLoop = [] (int k) { return k % beat < beat / 2 ? 60 : k % beat >= 3 * beat / 4 ? 64 : 0; };
+
+        beginTest ("Live: notes play round the loop, and stop lets go of them and of the pedal");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("notes.json", notesScenario));
+
+            const auto before = pump (controller, 1024);
+            expectSamples (before, 0, 0, 1024, [] (int) { return 0; }, 0.0f, "nothing is held before play");
+            expectSamples (before, 1, 0, 1024, [] (int) { return -1; }, 0.0f, "and nothing is sent");
+
+            controller.handle (command (R"({ "do": "play" })"));
+            const auto playing = pump (controller, 2 * beat + 1000, 441);
+            expectSamples (playing, 0, 0, 2 * beat + 1000, heldRoundTheLoop, 0.0f, "twice round and into the third");
+            expectSamples (playing, 1, 1, 2 * beat + 999, [] (int) { return 127; }, 0.0f, "the pedal is down");
+
+            controller.handle (command (R"({ "do": "stop" })"));
+            const auto stopped = pump (controller, 1024);
+            expectSamples (stopped, 0, 0, 1024, [] (int) { return 0; }, 0.0f, "the note is let go");
+            expectSamples (stopped, 1, 0, 1024, [] (int) { return 0; }, 0.0f, "and the pedal");
+
+            // Playback carries on from the middle of the first note, which has
+            // already started, so the next to sound is the second.
+            controller.handle (command (R"({ "do": "play" })"));
+            const auto again = pump (controller, beat);
+            expectSamples (again, 0, 0, beat - 1000, [] (int k) { return 1000 + k >= 3 * beat / 4 ? 64 : 0; }, 0.0f, "from where it stopped");
+            expectSamples (again, 0, beat - 1000, 1000, [] (int) { return 60; }, 0.0f, "and round again");
+            expectSamples (again, 1, 1, beat - 1, [] (int) { return 127; }, 0.0f, "with the pedal down again");
+        }
+
+        beginTest ("Live: moving the playhead lets go of held notes");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("notes.json", notesScenario));
+            controller.handle (command (R"({ "do": "play" })"));
+            expectSamples (pump (controller, 1024), 0, 0, 1024, [] (int) { return 60; }, 0.0f, "held");
+
+            controller.handle (command (R"({ "do": "locate", "beat": 0.6 })"));
+            expectSamples (pump (controller, 1024), 0, 0, 1024, [] (int) { return 0; }, 0.0f, "let go");
+        }
+
+        beginTest ("Live: notes carry on when the session changes, and at a new sample rate");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("notes.json", notesScenario));
+            controller.handle (command (R"({ "do": "play" })"));
+            pump (controller, beat / 2 + 1000);
+
+            controller.handle (command (R"({ "do": "addTrack", "file": "FOLDER/mono.wav" })"));
+            controller.handle (command (R"({ "do": "setGain", "track": 1, "gain": -120 })"));
+            pump (controller, 1000);  // the fader moves
+            expectSamples (pump (controller, beat, 441), 0, 0, beat, [&] (int k) { return heldRoundTheLoop (beat / 2 + 2000 + k); }, 1.0e-4f, "from the same place");
+
+            controller.handle (command (R"({ "do": "removeTrack", "track": 1 })"));
+            controller.handle (command (R"({ "do": "stop" })"));
+            pump (controller, 512);
+            controller.handle (command (R"({ "do": "stop" })"));
+            controller.prepare (44100.0, 256);
+            controller.handle (command (R"({ "do": "play" })"));
+
+            // A beat at 120 bpm is 22,050 samples at 44.1 kHz.
+            expectSamples (pump (controller, 22050, 256), 0, 0, 22050, [] (int k) { return k < 11025 ? 60 : k >= 16538 ? 64 : 0; }, 0.0f, "at the new rate");
+        }
+
+        beginTest ("Live: the instrument can't be taken away from its notes, and can be swapped for another");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("notes.json", notesScenario));
+
+            expectCommandFails (controller, R"({ "do": "removePlugin", "track": 0, "slot": 0 })", "tracks[0].clips[0].notes has nothing to play it: Synth has no plugins");
+            expectEquals (controller.getState()["tracks"][0]["plugins"].size(), 1, "nothing changed");
+
+            controller.handle (command (R"({ "do": "addPlugin", "track": 0, "path": "PROBE_SYNTH" })"));
+            controller.handle (command (R"({ "do": "removePlugin", "track": 0, "slot": 0 })"));
+            controller.handle (command (R"({ "do": "play" })"));
+            expectSamples (pump (controller, beat), 0, 0, beat, heldRoundTheLoop, 0.0f, "the new one plays them");
+        }
+
+        beginTest ("Live: the state shows a clip of notes, and saving keeps the notes and the controllers");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("notes.json", R"({ "loop": [0, 1], "tracks": [ )"
+                + synthTrack (R"({ "notes": [ { "note": 60, "length": 0.5 }, { "note": 64, "at": 0.75 } ] }, { "at": 2, "loop": 4, "notes": [ { "note": 72 } ] })",
+                              R"("report": "pedal")", R"("controllers": { "64": [[0, 127]] },)") + " ] }"));
+
+            const auto clips = controller.getState()["tracks"][0]["clips"];
+            expectEquals (clips[0]["name"].toString(), juce::String ("2 notes"));
+            expectEquals (static_cast<double> (clips[0]["length"]), 1.75);
+            expect (! static_cast<bool> (clips[0]["loop"]), "not looped");
+            expectEquals (clips[1]["name"].toString(), juce::String ("1 note"));
+            expectEquals (static_cast<double> (clips[1]["at"]), 2.0);
+            expect (clips[1]["length"].isVoid() && static_cast<bool> (clips[1]["loop"]), "looped for ever");
+
+            controller.handle (command (R"({ "do": "saveAs", "path": "FOLDER/saved/notes.json" })"));
+
+            const auto written = dawbox::Scenario::load (folder.getChildFile ("saved/notes.json"));
+            expectEquals (static_cast<int> (written.tracks[0].clips.size()), 2, "both clips are in the file");
+            expectEquals (static_cast<int> (written.tracks[0].controllers.size()), 1, "and the controller");
+
+            dawbox::Controller reopened;
+            reopened.handle (command (R"({ "do": "open", "path": "FOLDER/saved/notes.json" })"));
+            reopened.handle (command (R"({ "do": "play" })"));
+
+            const auto played = pump (reopened, 2 * beat);
+            expectSamples (played, 0, 0, 2 * beat, heldRoundTheLoop, 0.0f, "the notes, played from the saved file");
+            expectSamples (played, 1, 1, 2 * beat - 1, [] (int) { return 127; }, 0.0f, "and the pedal");
         }
     }
 

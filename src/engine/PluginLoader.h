@@ -5,6 +5,7 @@
 #include <juce_audio_processors_headless/juce_audio_processors_headless.h>
 
 #include <memory>
+#include <optional>
 
 namespace dawbox
 {
@@ -34,6 +35,17 @@ juce::String buildStampOf (const juce::File& bundle);
     dates, permissions and links). The copy appears at `destination` all at
     once or not at all. Throws Failure. */
 void copyBundle (const juce::File& source, const juce::File& destination);
+
+/** The place among the plugin's inputs of its sidechain input, or nullopt if it
+    has none. It is the first input after the main one. An instrument often has
+    no main input: its first input is then one that is off until a host asks
+    for it, and that is the sidechain. */
+std::optional<int> sidechainInputOf (const juce::AudioPluginInstance& plugin);
+
+/** Whether this is one of the parameters JUCE gives every plugin that takes
+    MIDI, 130 for each of the 16 channels, as its way of receiving controllers
+    over VST3. They are not the plugin's own, and not something to set. */
+bool isMidiController (const juce::AudioProcessorParameter& parameter);
 
 /** Finds a parameter by the ID it has in the plugin's source code ("mix"), by
     its VST3 number, or failing those by its name (any capitals). */

@@ -24,6 +24,7 @@ if (typeof window.__JUCE__ === 'undefined') {
     sidechain,
   });
 
+  // A clip of notes is named after how many it holds.
   const clip = (name, at, length, loop = false) => ({ name, at, length, loop });
 
   const state = {
@@ -39,6 +40,7 @@ if (typeof window.__JUCE__ === 'undefined') {
     tracks: [
       { name: 'Keys', gain: -3, pan: 0, clips: [clip('keys.wav', 0, 16)], plugins: [plugin('REM'), plugin('Ducker', '', 'Drums')] },
       { name: 'Drums', gain: 0, pan: 0.2, clips: [clip('drums.wav', 0, null, true)], plugins: [] },
+      { name: 'Lead', gain: -9, pan: 0, clips: [clip('8 notes', 0, null, true), clip('1 note', 14, 2)], plugins: [plugin('Synth')] },
       { name: 'Fill', gain: -6, pan: -0.4, clips: [clip('fill.wav', 12, 4)], plugins: [plugin('REM', 'softer-reverb'), plugin('Starter')] },
     ],
     master: { gain: 0, plugins: [] },

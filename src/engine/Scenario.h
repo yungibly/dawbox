@@ -50,12 +50,52 @@ struct PluginSlot
     juce::String sidechain;                                   // the name of the track that feeds its sidechain input; empty for none
 };
 
+/** A note in a clip. It starts `at` beats into the clip. */
+struct Note
+{
+    int number = 60;      // 0 to 127; 60 is middle C, which scenarios call "C3"
+    double at = 0.0;
+    double length = 1.0;  // in beats
+    int velocity = 100;   // 1 to 127
+};
+
+/** Something placed on the timeline: an audio file, or notes for the track's
+    plugin to play. One or the other. */
 struct Clip
 {
-    juce::File file;
+    juce::File file;               // empty for a clip of notes
+    std::vector<Note> notes;       // empty for a clip of audio
     double at = 0.0;               // where it starts, in beats
-    std::optional<double> length;  // in beats; without it, the file's own length (or for ever, when looped)
-    bool loop = false;             // repeat the file end to end for the whole length
+    std::optional<double> length;  // in beats; without it, to the end of the file or of the last note (or for ever, when looped)
+    bool loop = false;             // repeat for the whole length: a file end to end, notes every loopBeats
+    double loopBeats = 0.0;        // how many beats of a clip of notes go round, when it is looped
+
+    bool hasNotes() const { return ! notes.empty(); }
+
+    /** Where the last of its notes ends, in beats from its own start. */
+    double notesEnd() const;
+};
+
+struct ControllerPoint
+{
+    double beat = 0.0;
+    double value = 0.0;  // -1 to 1 for the pitch bend, whole numbers from 0 to 127 for everything else
+};
+
+/** One MIDI controller drawn over time, by the same rules as an AutomationLane. */
+struct ControllerLane
+{
+    // MIDI numbers its controllers from 0 to 119. These two are not among
+    // them, so they go by numbers of dawbox's own.
+    static constexpr int pressure = 128;
+    static constexpr int pitchBend = 129;
+
+    int number = 1;
+    std::vector<ControllerPoint> points;
+
+    /** Pedals and the like (64 to 69) are only ever down or up. They don't
+        move between points, they jump at each one. */
+    bool isSwitch() const { return number >= 64 && number <= 69; }
 };
 
 struct Track
@@ -64,11 +104,12 @@ struct Track
     double gainDb = 0.0;
     double pan = 0.0;  // -1 left .. 1 right
     std::vector<Clip> clips;
+    std::vector<ControllerLane> controllers;
     std::vector<PluginSlot> plugins;
 };
 
-/** Everything dawbox plays: a tempo, some tracks of audio with plugins on them,
-    and what part of it to render.
+/** Everything dawbox plays: a tempo, some tracks of audio and notes with
+    plugins on them, and what part of it to render.
 
     Every position is in beats (quarter notes) counted from 0, so in 4/4 bar 1
     is beat 0 and bar 3 is beat 8. */

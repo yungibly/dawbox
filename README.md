@@ -1,8 +1,9 @@
 # dawbox
 
 A small host for testing plugins, built for agents first. It plays a
-*scenario* (a tempo, a loop, tracks of audio with plugins on them, automation)
-through plugins loaded straight from their build folders.
+*scenario* (a tempo, a loop, tracks of audio and MIDI notes with plugins on
+them, automation) through plugins, effects and instruments alike, loaded
+straight from their build folders.
 
 It is not a DAW and does not want to be one. It exists so that plugins in
 development can be played in a real musical setting without going anywhere near
@@ -41,7 +42,7 @@ Run these from the repo root.
 | `cmake --build --preset release --target install-app` | *Mac only.* Puts the window in `/Applications` as dawbox, replacing the copy there. A dawbox that is open carries on as it was until it is quit and reopened. |
 | `ctest --preset release` | Runs the tests. Takes a couple of seconds. |
 | `build/release/dawbox render <scenario.json> <out.wav>` | Plays a scenario and writes what comes out of the master. |
-| `build/release/dawbox params <plugin.vst3>` | Lists a plugin's parameters. |
+| `build/release/dawbox params <plugin.vst3>` | Lists a plugin's parameters, and says what it takes: how many channels (`inputs`), a sidechain (`sidechainInput`), MIDI (`takesMidi`), and whether it is an `instrument`. |
 | `build/release/dawbox plugins` | Lists what is in dawbox's own plugin folder, and where the folder is. |
 | `build/release/dawbox install <plugin.vst3> [--as <label>]` | Copies a build into that folder, for the window to offer. |
 | `open -a /Applications/dawbox.app [scenario.json]` | *Mac only.* Opens the window, on that scenario if one is given. A dawbox that is already open switches to it. |
@@ -67,7 +68,8 @@ Open dawbox from Applications, the Dock or Spotlight, add a loop with
 - **Transport**: play and stop (Space), back to the start, the loop on or off
   and where it runs, the tempo. Click the ruler to move the playhead.
 - **Each track**: a gain fader, a pan, a level meter, its clips on the
-  timeline, and its plugins. Double-click a fader to put it back to the middle,
+  timeline, and its plugins. A clip of notes shows how many it holds.
+  Double-click a fader to put it back to the middle,
   or a name to change it.
 - **Plugins**: a track's **+** lists what is in dawbox's plugin folder, or
   takes any `.vst3` file. Click a plugin's name to open its own window.
@@ -94,8 +96,9 @@ keeps the plugin's state, and puts its window back where it was.
 It plays through the Mac's current output, at whatever rate that is already
 running at, alongside everything else. It takes nothing over.
 
-What the window does not do yet: move or trim clips, draw automation, or play
-MIDI. Those are done by editing the scenario file, then pressing Reload.
+What the window does not do yet: move or trim clips, write notes, or draw
+automation and controllers. Those are done by editing the scenario file, then
+pressing Reload. It plays the notes a scenario holds, not a MIDI keyboard.
 
 ## dawbox's plugin folder
 
@@ -173,7 +176,7 @@ know is an error, not something it quietly ignores.
 | `timeSignature` | `[4, 4]` | |
 | `loop` | none | `[start, end]`. When playback reaches the end it jumps back to the start. |
 | `render.from` | 0 | Where playback starts. |
-| `render.beats` | to the end of the last clip | How long the transport runs. Required with a loop, or with a looped clip that has no length. |
+| `render.beats` | to the end of the last clip, of audio or of notes | How long the transport runs. Required with a loop, or with a looped clip that has no length. |
 | `render.tail` | 0 | Seconds. After playing, the transport stops and this much more is rendered, to hear what rings on. |
 
 ### Tracks and the master
@@ -183,12 +186,13 @@ know is an error, not something it quietly ignores.
 | `name` | Track 1, Track 2... | Used in reports. |
 | `gain` | 0 | Decibels. |
 | `pan` | 0 | -1 is left, 1 is right. A balance control: in the centre both sides are untouched. |
-| `clips` | none | |
+| `clips` | none | Audio, notes, or some of each. |
+| `controllers` | none | MIDI controllers for the plugin that plays the track's notes. |
 | `plugins` | none | In the order the sound passes through them. |
 
 `master` takes `gain` and `plugins` only.
 
-### Clips
+### Clips of audio
 
 | Setting | Default | |
 | --- | --- | --- |
@@ -199,6 +203,86 @@ know is an error, not something it quietly ignores.
 
 A mono file plays on both sides. A file at another sample rate is converted and
 the report says so; set `sampleRate` to match the file to play it untouched.
+
+### Clips of notes
+
+A clip with `notes` in place of `file` is played by a plugin: an instrument, or
+anything else that takes MIDI.
+
+```json
+{
+  "tempo": 100,
+  "render": { "beats": 16, "tail": 2 },
+  "tracks": [
+    {
+      "name": "Synth",
+      "clips": [
+        { "loop": 4, "notes": [
+          { "note": "C2", "length": 0.5 },
+          { "note": "G2", "at": 1.5, "length": 0.5, "velocity": 80 },
+          { "note": "Bb2", "at": 3 } ] },
+        { "at": 8, "notes": [ { "note": "C3", "length": 8 }, { "note": "Eb3", "length": 8 } ] }
+      ],
+      "controllers": { "1": [[0, 0], [16, 127]], "pitchBend": [[15, 0], [16, 1]] },
+      "plugins": [ { "path": "Synth.vst3" } ]
+    }
+  ]
+}
+```
+
+| Setting | Default | |
+| --- | --- | --- |
+| `notes` | required | A list of notes. |
+| `at` | 0 | Where the clip starts. |
+| `length` | to the end of its last note | In beats. Notes that reach past it are cut off there. |
+| `loop` | none | A number of beats: that much of the clip repeats, for the whole `length`, or for ever without one. Notes that reach past it are cut off there. |
+
+And each note:
+
+| Setting | Default | |
+| --- | --- | --- |
+| `note` | required | Its name and octave, with `#` or `b` if it has one (`"C3"`, `"F#2"`, `"Bb-1"`), or its MIDI number. Middle C, number 60, is `"C3"`, as in Logic and Ableton Live. They go from `"C-2"` (0) to `"G8"` (127). |
+| `at` | 0 | Where it starts, in beats from the start of its clip. |
+| `length` | 1 | In beats. |
+| `velocity` | 100 | 1 to 127. |
+
+- A track's notes, all of them, go to the first plugin on the track that takes
+  MIDI. If none does, that is an error. The report marks the one that got them
+  (`playsMidi`). All of it is sent on channel 1.
+- Notes start and end on the exact sample, whatever the block size.
+- A note that starts while the same one is still held ends it, as pressing a
+  key again would. Notes that end on a sample are let go before others start
+  there.
+- Whatever is still held is let go where the loop jumps back to its start, and
+  where the transport stops. A note that starts before `render.from`, or before
+  the start of the loop once it has gone round, is not played.
+- An instrument with no audio input replaces whatever sound comes before it on
+  its track. The report's `warnings` say so if there is any.
+
+### Controllers
+
+`controllers` draws a MIDI controller over time, as a list of `[beat, value]`
+points for each. The beats are the song's, not a clip's.
+
+| Name | Values | |
+| --- | --- | --- |
+| `"0"` to `"119"` | 0 to 127, whole numbers | The controller with that MIDI number. The mod wheel is `"1"`, expression is `"11"`, the sustain pedal is `"64"`. |
+| `"pressure"` | 0 to 127, whole numbers | Channel pressure, or aftertouch. |
+| `"pitchBend"` | -1 to 1 | All the way down to all the way up. How many semitones that is, is up to the plugin. |
+
+- They follow the same rules as automation, below: a straight line between
+  points, a jump where two are on one beat. But where automation moves once per
+  block, a controller reaches each point on its exact sample, and is sent every
+  64 samples on the way, if its value has changed.
+- Pedals and switches, `"64"` to `"69"`, are only ever down (64 and over) or
+  up, so there is no line between their points: they jump at each one. They
+  are sent one sample late, so that a pedal going down catches the notes that
+  start there and not the ones that end there. They come up when the transport
+  stops.
+- Wherever playback starts, or jumps to, the plugin is told where each
+  controller stands there.
+- Over VST3 a plugin has to say which controllers it takes, and never sees the
+  others. One built with JUCE that takes MIDI takes them all.
 
 ### Plugins
 
@@ -246,16 +330,18 @@ something else: the kick, for a plugin on the bass.
   feed each other in a circle.
 - The sidechain arrives lined up with the plugin's own input, whatever latency
   the plugins before either of them have.
-- The sidechain input is the plugin's first input after its main one. It is fed
-  in stereo, or summed to mono for a plugin that takes nothing else there (the
-  report's `warnings` say so). A plugin with no such input is an error.
-  `dawbox params <plugin>` says whether it has one (`sidechainInput`).
+- The sidechain input is the plugin's first input after its main one. An
+  instrument often has no main input: if its first input is off until a host
+  asks for it, that is its sidechain. It is fed in stereo, or summed to mono
+  for a plugin that takes nothing else there (the report's `warnings` say so).
+  A plugin with no such input is an error. `dawbox params <plugin>` says
+  whether it has one (`sidechainInput`).
 
 ## What a render is
 
 - The transport plays from `render.from` for `render.beats`, going round the
   loop if there is one. Then it stops, and the tail is rendered with plugins
-  still running and no clips playing.
+  still running and no clips playing. Notes still held are let go at the stop.
 - A block never straddles the end of the loop. It ends there, and the next one
   starts at the loop's beginning, so plugins see shorter blocks now and then.
 - A plugin that reports latency is compensated for: other tracks wait for it,
@@ -300,7 +386,8 @@ from the output, only evened out between tracks.
 `nanOrInf` counts broken samples, which should always be 0. `warnings` lists
 anything that was done for you and might matter, like converting a file's
 sample rate. A plugin whose sidechain is fed has `"sidechain"` in its entry,
-with the name of the track that feeds it.
+with the name of the track that feeds it. One that is sent its track's notes
+and controllers has `"playsMidi": true`.
 
 For a closer look at a rendered file (spectrum, spectrogram, stats), use
 `pnpm audiotool` in the audio-plugins repo.
@@ -318,8 +405,8 @@ code as it stands. It expects dawbox's release build at
 src/engine/       everything that plays a scenario, shared by the tool, the
                   window and the tests
   Scenario        the scenario format: reading, checking and writing the JSON
-  Session         a scenario loaded and playable: transport, clips, mixer,
-                  automation, latency
+  Session         a scenario loaded and playable: transport, clips, notes,
+                  mixer, automation, latency
   Engine          the offline render, on top of a session
   Controller      the open scenario playing live, driven by plain commands
   PluginLoader    loading a .vst3 from its path, parameters, saved state
@@ -332,7 +419,8 @@ src/app/          the window: audio output, dialogs, plugin editor windows
   ui/             the page the window shows: plain HTML, CSS and JavaScript,
                   with a stand-in (mock.js) for previewing it in a browser
 tests/            EngineTests.cpp, and probe/: a plugin that reports what its
-                  host tells it and feeds it, which the tests play through
+                  host tells it and feeds it, as an effect and as an
+                  instrument, which the tests play through
 external/         JUCE, pinned as a git submodule
 build/, out/      generated; not committed
 ```

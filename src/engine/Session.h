@@ -26,6 +26,7 @@ struct PluginReport
 
     bool hasSidechainInput = false;  // whether a track could feed it at all
     juce::String sidechain;          // the track that does; empty for none
+    bool playsMidi = false;          // whether the track's notes and controllers go to it
 
     /** Each parameter the scenario set, under the name the scenario used, with
         the value the plugin shows for it: the check that "-3" was taken as
@@ -123,7 +124,8 @@ public:
         each other inside the session; this much delay is left on the output. */
     int getLatency() const;
 
-    /** Where the last clip ends, or nullopt if a looped clip never does. */
+    /** Where the last clip ends, of audio or of notes, or nullopt if a looped
+        clip never does. */
     std::optional<Position> getLastClipEnd() const;
 
     std::vector<PluginReport> getPluginReports() const;

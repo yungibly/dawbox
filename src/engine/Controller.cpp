@@ -657,7 +657,11 @@ juce::var Controller::getState() const
             // length has none: it plays to the end of whatever is shown.
             std::optional<double> length = clip.length;
 
-            if (! length.has_value() && ! clip.loop)
+            if (! length.has_value() && ! clip.loop && clip.hasNotes())
+            {
+                length = clip.notesEnd();
+            }
+            else if (! length.has_value() && ! clip.loop)
             {
                 juce::StringArray ignored;
                 length = cache.get (clip.file, options.sampleRate, ignored)->getNumSamples() / (options.sampleRate * 60.0 / document.tempo);
@@ -667,7 +671,8 @@ juce::var Controller::getState() const
                 lastClipEnd = juce::jmax (lastClipEnd, clip.at + *length);
 
             auto* object = new juce::DynamicObject();
-            object->setProperty ("name", clip.file.getFileName());
+            object->setProperty ("name", clip.hasNotes() ? juce::String (clip.notes.size()) + (clip.notes.size() == 1 ? " note" : " notes")
+                                                         : clip.file.getFileName());
             object->setProperty ("at", clip.at);
             object->setProperty ("length", length.has_value() ? juce::var (*length) : juce::var());
             object->setProperty ("loop", clip.loop);

@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <tuple>
 
 namespace dawbox
 {
@@ -124,6 +125,288 @@ struct ClipPlayer
 };
 
 //==============================================================================
+/** Points with straight lines between them, holding before the first and after
+    the last. Its places are beats or samples, as its owner likes. */
+struct Curve
+{
+    std::vector<std::pair<double, float>> points;  // place, value; in order of place
+
+    float valueAt (double place) const
+    {
+        if (place < points.front().first)
+            return points.front().second;
+
+        // The last point at or before this place: with two points on one place
+        // that is the second, so a jump has happened once the place is reached.
+        const auto next = std::upper_bound (points.begin(), points.end(), place,
+                                            [] (double p, const std::pair<double, float>& point) { return p < point.first; });
+
+        if (next == points.end())
+            return points.back().second;
+
+        const auto previous = std::prev (next);
+        const auto along = (place - previous->first) / (next->first - previous->first);
+
+        return previous->second + static_cast<float> (along) * (next->second - previous->second);
+    }
+};
+
+//==============================================================================
+/** Works out, block by block, the MIDI for a track's notes and controllers.
+    Everything goes out on channel 1.
+
+    What starts in a block is found from the position alone, as with clips, so
+    the transport can go anywhere. What has to be remembered is what the plugin
+    was last told: a key that went down has to come up again, wherever the
+    transport has gone in the meantime. */
+class MidiPlayer
+{
+public:
+    MidiPlayer()
+    {
+        upAt.fill (notHeld);
+
+        // Room enough that the audio thread never has to ask for more.
+        events.ensureSize (1 << 16);
+        starting.reserve (1 << 10);
+    }
+
+    /** `end` is the first sample the clip no longer plays. */
+    void add (const Clip& clip, Position end) { clips.push_back ({ clip, end }); }
+
+    void add (const ControllerLane& drawn, const Timing& timing)
+    {
+        DrawnController controller;
+        controller.number = drawn.number;
+        controller.isSwitch = drawn.isSwitch();
+        controller.lateBy = controller.isSwitch ? 1 : 0;
+
+        auto& points = controller.curve.points;
+
+        for (const auto& point : drawn.points)
+        {
+            const auto place = static_cast<double> (timing.toSamples (point.beat) + controller.lateBy);
+            const auto value = drawn.number == ControllerLane::pitchBend ? 8192.0 + point.value * (point.value < 0.0 ? 8192.0 : 8191.0)
+                                                                         : point.value;
+
+            // A switch stays as it is right up to its next point.
+            if (controller.isSwitch && ! points.empty())
+                points.emplace_back (place, points.back().second);
+
+            points.emplace_back (place, static_cast<float> (value));
+        }
+
+        controllers.push_back (std::move (controller));
+    }
+
+    bool isEmpty() const { return clips.empty() && controllers.empty(); }
+
+    /** The MIDI for the block play() or stop() was last called for. */
+    const juce::MidiBuffer& getEvents() const { return events; }
+
+    /** Call for each block the transport runs through. */
+    void play (Position from, int numSamples, const Timing& timing)
+    {
+        const auto to = from + numSamples;
+        const auto jumped = from != expected;
+
+        events.clear();
+
+        // Playback has started, been moved, or gone back round the loop. Keys
+        // still down were pressed somewhere else.
+        if (jumped)
+            letGoOfEveryKey();
+
+        for (auto& controller : controllers)
+            controller.addTo (events, from, to, jumped);
+
+        starting.clear();
+
+        for (const auto& clip : clips)
+            findNotesStarting (clip, from, to, timing);
+
+        // By when they start, and then by the note, so that what a plugin is
+        // sent never depends on the order notes are written in.
+        std::sort (starting.begin(), starting.end(), [] (const Press& a, const Press& b)
+        {
+            return std::tie (a.start, a.number, a.velocity) < std::tie (b.start, b.number, b.velocity);
+        });
+
+        for (const auto& press : starting)
+        {
+            // Keys come up before others go down on the same sample. One that
+            // is pressed while it is still down comes up first too.
+            letGoOfKeysDue (press.start, from);
+
+            if (isHeld (press.number))
+                letGo (press.number, press.start - from);
+
+            events.addEvent (juce::MidiMessage::noteOn (1, press.number, static_cast<juce::uint8> (press.velocity)),
+                             static_cast<int> (press.start - from));
+            upAt[static_cast<size_t> (press.number)] = press.end;
+        }
+
+        letGoOfKeysDue (to - 1, from);
+        expected = to;
+    }
+
+    /** Call for each block the transport is stopped in. The first one lets go
+        of everything that is down: keys, and pedals, which would hold them. */
+    void stop()
+    {
+        events.clear();
+
+        if (expected == nowhere)
+            return;
+
+        letGoOfEveryKey();
+
+        for (auto& controller : controllers)
+            if (controller.isSwitch && controller.lastSent > 0)
+                controller.send (events, 0, 0);
+
+        expected = nowhere;
+    }
+
+private:
+    static constexpr Position nowhere = -1;
+    static constexpr Position notHeld = -1;
+
+    struct NoteClip
+    {
+        Clip clip;
+        Position end = forever;
+    };
+
+    /** A key going down in the block being worked out, and when it comes up. */
+    struct Press
+    {
+        Position start;
+        Position end;
+        int number;
+        int velocity;
+    };
+
+    struct DrawnController
+    {
+        int number = 0;
+        bool isSwitch = false;
+        Curve curve;                  // places in samples, values as MIDI numbers them
+        int lastSent = -1;            // before anything is sent, a value there isn't
+        Position lookFrom = nowhere;  // where to look first after a jump
+
+        // Pedals are sent one sample late. A VST3 gets its controllers apart
+        // from its notes, and JUCE puts them first on any one sample: a pedal
+        // going down just as a note ends, or as the loop goes back to its
+        // start, would catch that note and hold it. Late, it catches only the
+        // notes that start there.
+        Position lateBy = 0;
+
+        // How often, in samples, the value is looked at between points. It is
+        // counted from the start of the timeline and not of the block, so a
+        // slope is sent the same whatever the block size. JUCE hands a VST3 no
+        // more than 2048 events at once: at this rate it takes 16 controllers,
+        // all moving, to fill the longest block there can be.
+        static constexpr Position step = 64;
+
+        void send (juce::MidiBuffer& destination, int value, int offset)
+        {
+            if (value == lastSent)
+                return;
+
+            destination.addEvent (number == ControllerLane::pitchBend ? juce::MidiMessage::pitchWheel (1, value)
+                                  : number == ControllerLane::pressure ? juce::MidiMessage::channelPressureChange (1, value)
+                                                                       : juce::MidiMessage::controllerEvent (1, number, value),
+                                  offset);
+            lastSent = value;
+        }
+
+        /** The first place at or after `time` to look at the value. */
+        Position nextLook (Position time) const
+        {
+            const auto onStep = (time + step - 1) / step * step;
+            const auto point = std::lower_bound (curve.points.begin(), curve.points.end(), static_cast<double> (time),
+                                                 [] (const std::pair<double, float>& p, double t) { return p.first < t; });
+
+            return point == curve.points.end() ? onStep : std::min (onStep, static_cast<Position> (point->first));
+        }
+
+        void addTo (juce::MidiBuffer& destination, Position from, Position to, bool jumped)
+        {
+            if (jumped)
+                lookFrom = from + lateBy;
+
+            for (auto time = lookFrom >= from ? lookFrom : nextLook (from); time < to; time = nextLook (time + 1))
+                send (destination, juce::roundToInt (curve.valueAt (static_cast<double> (time))), static_cast<int> (time - from));
+        }
+    };
+
+    //==========================================================================
+    void findNotesStarting (const NoteClip& placed, Position from, Position to, const Timing& timing)
+    {
+        const auto& clip = placed.clip;
+        double firstPass = 0.0, lastPass = 0.0;
+
+        if (clip.loop)
+        {
+            // The times round that reach into this block, and one more on each
+            // side, where rounding to whole samples can move a note over.
+            const auto passAt = [&] (Position time) { return std::floor ((timing.toBeats (time) - clip.at) / clip.loopBeats); };
+            firstPass = juce::jmax (0.0, passAt (from) - 1.0);
+            lastPass = passAt (to) + 1.0;
+        }
+
+        for (auto pass = firstPass; pass <= lastPass; ++pass)
+        {
+            const auto passStart = clip.at + pass * clip.loopBeats;
+            const auto passEnd = clip.loop ? timing.toSamples (clip.at + (pass + 1.0) * clip.loopBeats) : forever;
+
+            for (const auto& note : clip.notes)
+            {
+                const auto start = timing.toSamples (passStart + note.at);
+
+                if (start < from || start >= to || start >= placed.end)
+                    continue;
+
+                const auto end = std::min ({ timing.toSamples (passStart + note.at + note.length), passEnd, placed.end });
+                starting.push_back ({ start, std::max (end, start + 1), note.number, note.velocity });
+            }
+        }
+    }
+
+    bool isHeld (int number) const { return upAt[static_cast<size_t> (number)] != notHeld; }
+
+    void letGo (int number, Position offset)
+    {
+        events.addEvent (juce::MidiMessage::noteOff (1, number), static_cast<int> (offset));
+        upAt[static_cast<size_t> (number)] = notHeld;
+    }
+
+    /** Lets go of the keys due to come up at or before `last`. */
+    void letGoOfKeysDue (Position last, Position blockStart)
+    {
+        for (int number = 0; number < static_cast<int> (upAt.size()); ++number)
+            if (const auto up = upAt[static_cast<size_t> (number)]; up != notHeld && up <= last)
+                letGo (number, up - blockStart);
+    }
+
+    void letGoOfEveryKey()
+    {
+        for (int number = 0; number < static_cast<int> (upAt.size()); ++number)
+            if (isHeld (number))
+                letGo (number, 0);
+    }
+
+    std::vector<NoteClip> clips;
+    std::vector<DrawnController> controllers;
+
+    juce::MidiBuffer events;
+    std::vector<Press> starting;
+    std::array<Position, 128> upAt;  // for each key, when it comes up
+    Position expected = nowhere;     // where the next block starts, if nothing jumps
+};
+
+//==============================================================================
 /** Holds a track back by a fixed number of samples, so it lines up with a
     track whose plugins take longer to answer. */
 class Delay
@@ -178,6 +461,37 @@ public:
 private:
     std::array<std::vector<float>, 2> lines;
     size_t index = 0;
+};
+
+/** The same for MIDI: a plugin whose sound arrives late has to get its notes
+    just as late. */
+class MidiDelay
+{
+public:
+    MidiDelay()
+    {
+        for (auto* buffer : { &waiting, &stillWaiting })
+            buffer->ensureSize (1 << 16);
+    }
+
+    void setLength (int samples) { length = samples; }
+
+    /** Takes in what `arrives` in this block and gives back what is `due` in it. */
+    void process (const juce::MidiBuffer& arrives, juce::MidiBuffer& due, int numSamples)
+    {
+        waiting.addEvents (arrives, 0, numSamples, length);
+
+        due.clear();
+        due.addEvents (waiting, 0, numSamples, 0);
+
+        stillWaiting.clear();
+        stillWaiting.addEvents (waiting, numSamples, -1, -numSamples);
+        waiting.swapWith (stillWaiting);
+    }
+
+private:
+    juce::MidiBuffer waiting, stillWaiting;
+    int length = 0;
 };
 
 //==============================================================================
@@ -254,42 +568,24 @@ private:
 };
 
 //==============================================================================
-/** One parameter drawn over time, with its values already in the plugin's 0..1. */
+/** One parameter drawn over time. */
 struct Lane
 {
     juce::AudioProcessorParameter* parameter = nullptr;
-    std::vector<std::pair<double, float>> points;  // beat, value; in beat order
-
-    float valueAt (double beat) const
-    {
-        if (beat < points.front().first)
-            return points.front().second;
-
-        // The last point at or before this beat: with two points on one beat
-        // that is the second, so a jump has happened once the beat is reached.
-        const auto next = std::upper_bound (points.begin(), points.end(), beat,
-                                            [] (double b, const std::pair<double, float>& point) { return b < point.first; });
-
-        if (next == points.end())
-            return points.back().second;
-
-        const auto previous = std::prev (next);
-        const auto along = (beat - previous->first) / (next->first - previous->first);
-
-        return previous->second + static_cast<float> (along) * (next->second - previous->second);
-    }
+    Curve curve;  // places in beats, values already in the plugin's 0..1
 };
 
 /** Plain stereo in and out with nothing else connected, but for the sidechain
-    input, which is as given. The sidechain is the first input after the main one. */
+    input, which is as given. */
 juce::AudioProcessor::BusesLayout stereoWith (const juce::AudioPluginInstance& plugin, const juce::AudioChannelSet& sidechain)
 {
+    const auto sidechainInput = sidechainInputOf (plugin);
     auto layout = plugin.getBusesLayout();
 
     for (int i = 0; i < layout.inputBuses.size(); ++i)
-        layout.inputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo()
-                                           : i == 1 ? sidechain
-                                                    : juce::AudioChannelSet::disabled();
+        layout.inputBuses.getReference (i) = i == sidechainInput ? sidechain
+                                           : i == 0              ? juce::AudioChannelSet::stereo()
+                                                                 : juce::AudioChannelSet::disabled();
 
     for (int i = 0; i < layout.outputBuses.size(); ++i)
         layout.outputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
@@ -304,16 +600,13 @@ void useStereoIfPossible (juce::AudioPluginInstance& plugin)
     plugin.setBusesLayout (stereoWith (plugin, juce::AudioChannelSet::disabled()));
 }
 
-bool hasSidechainInput (const juce::AudioPluginInstance& plugin)
-{
-    return plugin.getBusCount (true) > 1;
-}
-
 /** Switches the plugin's sidechain input on: stereo, or mono for a plugin that
     takes no other. `setting` and `source` are for the message when it can't. */
 void connectSidechain (juce::AudioPluginInstance& plugin, const juce::String& setting, const juce::String& source)
 {
-    if (! hasSidechainInput (plugin))
+    const auto sidechainInput = sidechainInputOf (plugin);
+
+    if (! sidechainInput.has_value())
         throw Failure (setting + " is \"" + source + "\", but " + plugin.getName() + " has no sidechain input");
 
     const auto choices = { juce::AudioChannelSet::stereo(), juce::AudioChannelSet::mono() };
@@ -327,7 +620,7 @@ void connectSidechain (juce::AudioPluginInstance& plugin, const juce::String& se
     for (const auto& channels : choices)
     {
         auto layout = plugin.getBusesLayout();
-        layout.inputBuses.getReference (1) = channels;
+        layout.inputBuses.getReference (*sidechainInput) = channels;
 
         if (plugin.setBusesLayout (layout))
             return;
@@ -353,7 +646,8 @@ public:
                   juce::AudioPlayHead& playHead, double startBeat, juce::StringArray& warnings)
         : instance (loadPlugin (slot.path, options.sampleRate, options.blockSize, options.loadFromCopies))
     {
-        report.hasSidechainInput = hasSidechainInput (*instance);
+        const auto sidechainInput = sidechainInputOf (*instance);
+        report.hasSidechainInput = sidechainInput.has_value();
         report.sidechain = slot.sidechain;
 
         if (slot.sidechain.isEmpty())
@@ -386,7 +680,7 @@ public:
             lane.parameter = &findParameter (*instance, drawn.param);
 
             for (const auto& point : drawn.points)
-                lane.points.emplace_back (point.beat, toNormalised (*lane.parameter, point.value));
+                lane.curve.points.emplace_back (point.beat, toNormalised (*lane.parameter, point.value));
 
             lanes.push_back (std::move (lane));
         }
@@ -402,7 +696,9 @@ public:
 
         report.latencySamples = instance->getLatencySamples();
 
-        numInputs = instance->getMainBusNumInputChannels();
+        // An instrument whose only input is a sidechain has nothing for the
+        // track's own sound to go into.
+        numInputs = sidechainInput == 0 ? 0 : instance->getMainBusNumInputChannels();
         numOutputs = instance->getMainBusNumOutputChannels();
         scratch.setSize (juce::jmax (1, instance->getTotalNumInputChannels(), instance->getTotalNumOutputChannels()),
                          options.blockSize);
@@ -416,11 +712,11 @@ public:
         if (slot.sidechain.isNotEmpty())
         {
             // Where the sidechain's channels sit among those the plugin is
-            // handed: after the main input's, however many those are.
-            sidechainChannels = juce::jmin (2, instance->getChannelCountOfBus (true, 1));
+            // handed: after the main input's, if there is one.
+            sidechainChannels = juce::jmin (2, instance->getChannelCountOfBus (true, *sidechainInput));
 
             for (int channel = 0; channel < sidechainChannels; ++channel)
-                sidechainAt[static_cast<size_t> (channel)] = instance->getChannelIndexInProcessBlockBuffer (true, 1, channel);
+                sidechainAt[static_cast<size_t> (channel)] = instance->getChannelIndexInProcessBlockBuffer (true, *sidechainInput, channel);
 
             if (sidechainChannels == 1)
                 warnings.add (report.name + " on " + trackName + " has a mono sidechain input: " + slot.sidechain + " is summed to mono going into it.");
@@ -436,6 +732,8 @@ public:
     juce::AudioPluginInstance& getInstance() { return *instance; }
     const PluginReport& getReport() const { return report; }
     int currentLatency() const { return instance->getLatencySamples(); }
+    bool takesAudio() const { return numInputs > 0; }
+    bool takesMidi() const { return instance->acceptsMidi(); }
 
     //==========================================================================
     // The sidechain. The track that feeds it has to arrive lined up with the
@@ -460,13 +758,27 @@ public:
         put on its input for the sidechain's sake. */
     int totalDelay() const { return inputDelaySamples + report.latencySamples; }
 
+    //==========================================================================
+    /** The MIDI the plugin is sent: its track's. It is read each time this
+        plugin plays. */
+    void playFrom (const juce::MidiBuffer& source)
+    {
+        incomingMidi = &source;
+        report.playsMidi = true;
+    }
+
+    /** Holds the MIDI back as long as the plugins before this one hold back
+        the sound, and as long as its own input waits. Call after delayInput(). */
+    void delayMidi (int samplesBefore) { midiDelay.setLength (samplesBefore + inputDelaySamples); }
+
+    //==========================================================================
     /** Moves every automated parameter to where its lane is at this beat. A
         plugin is told once per block, as it is by most hosts. */
     void automate (double beat)
     {
         for (auto& lane : lanes)
         {
-            const auto value = lane.valueAt (beat);
+            const auto value = lane.curve.valueAt (beat);
 
             if (! juce::exactlyEqual (value, lane.parameter->getValue()))
                 lane.parameter->setValue (value);
@@ -504,6 +816,10 @@ public:
 
         juce::AudioBuffer<float> block (scratch.getArrayOfWritePointers(), scratch.getNumChannels(), numSamples);
         midi.clear();
+
+        if (incomingMidi != nullptr)
+            midiDelay.process (*incomingMidi, midi, numSamples);
+
         instance->processBlock (block, midi);
 
         if (numOutputs == 0)
@@ -525,6 +841,9 @@ private:
     int numInputs = 0;
     int numOutputs = 0;
 
+    const juce::MidiBuffer* incomingMidi = nullptr;
+    MidiDelay midiDelay;
+
     const juce::AudioBuffer<float>* feed = nullptr;
     int sidechainChannels = 0;
     std::array<int, 2> sidechainAt {};
@@ -535,18 +854,56 @@ private:
 
 using PluginChain = std::vector<std::unique_ptr<HostedPlugin>>;
 
-/** `setting` is how the scenario names the track: tracks[0], or master. */
-PluginChain loadChain (const Track& track, const juce::String& setting, const SessionOptions& options,
+/** `setting` is how the scenario names the track: tracks[0], or master.
+    `hasSound` is whether there is any sound for the first plugin to work on. */
+PluginChain loadChain (const Track& track, const juce::String& setting, bool hasSound, const SessionOptions& options,
                        juce::AudioPlayHead& playHead, double startBeat, juce::StringArray& warnings)
 {
     PluginChain chain;
 
     for (size_t slot = 0; slot < track.plugins.size(); ++slot)
+    {
         chain.push_back (std::make_unique<HostedPlugin> (track.plugins[slot], track.name,
                                                          setting + ".plugins[" + juce::String (static_cast<int> (slot)) + "]",
                                                          options, playHead, startBeat, warnings));
 
+        if (hasSound && ! chain.back()->takesAudio())
+            warnings.add (chain.back()->getReport().name + " on " + track.name
+                          + " takes no audio in, so what comes before it there is not heard.");
+
+        hasSound = true;
+    }
+
     return chain;
+}
+
+/** Sends a track's MIDI to the first of its plugins that takes any. `setting`
+    is how the scenario names the track. */
+void connectMidi (PluginChain& chain, const MidiPlayer& midi, const Track& track, const juce::String& setting)
+{
+    if (midi.isEmpty())
+        return;
+
+    juce::StringArray names;
+
+    for (auto& plugin : chain)
+    {
+        if (plugin->takesMidi())
+        {
+            plugin->playFrom (midi.getEvents());
+            return;
+        }
+
+        names.add (plugin->getReport().name);
+    }
+
+    const auto notes = std::find_if (track.clips.begin(), track.clips.end(), [] (const Clip& clip) { return clip.hasNotes(); });
+
+    throw Failure (setting + (notes != track.clips.end() ? ".clips[" + juce::String (static_cast<int> (notes - track.clips.begin())) + "].notes"
+                                                         : juce::String (".controllers"))
+                   + " has nothing to play it: "
+                   + (names.isEmpty() ? track.name + " has no plugins"
+                                      : "no plugin on " + track.name + " takes MIDI. It has: " + names.joinIntoString (", ")));
 }
 
 void runChain (PluginChain& chain, juce::AudioBuffer<float>& audio, int numSamples, double beat)
@@ -572,6 +929,7 @@ std::pair<float, float> levelsFor (double gainDb, double pan)
 struct TrackPlayer
 {
     std::vector<ClipPlayer> clips;
+    MidiPlayer midi;
     PluginChain plugins;
     Delay alignment;
     Fader fader;
@@ -583,9 +941,9 @@ struct TrackPlayer
 };
 
 /** Connects the sidechains of a chain to the tracks that feed them, and makes
-    each feed and the plugin's own input arrive together. `arriving` is how
-    late the sound already is when it reaches the chain. Returns how late it
-    is on leaving. */
+    each feed, the plugin's own input and its MIDI arrive together. `arriving`
+    is how late the sound already is when it reaches the chain. Returns how
+    late it is on leaving. */
 int connectSidechains (PluginChain& chain, const Track& track, const Scenario& scenario,
                        const std::vector<std::unique_ptr<TrackPlayer>>& tracks, int arriving)
 {
@@ -606,6 +964,7 @@ int connectSidechains (PluginChain& chain, const Track& track, const Scenario& s
                 plugin.delayFeed (lateness - source.latency);
         }
 
+        plugin.delayMidi (lateness);
         lateness += plugin.totalDelay();
     }
 
@@ -668,6 +1027,7 @@ struct Session::Impl
     PluginChain master;
     Fader masterFader;
     int latency = 0;
+    Position lastClipEnd = 0;
 
     // The transport as the playing thread keeps it.
     Position position = 0;
@@ -704,23 +1064,44 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
         player->sound.setSize (2, options.blockSize);
         player->sound.clear();
 
-        for (const auto& clip : track.clips)
+        const auto setting = "tracks[" + juce::String (static_cast<int> (index)) + "]";
+        auto hasAudio = false;
+
+        for (size_t i = 0; i < track.clips.size(); ++i)
         {
-            ClipPlayer clipPlayer;
-            clipPlayer.audio = cache.get (clip.file, options.sampleRate, warnings);
-            clipPlayer.start = s.timing.toSamples (clip.at);
-            clipPlayer.loop = clip.loop;
+            const auto& clip = track.clips[i];
+            const auto start = s.timing.toSamples (clip.at);
+            auto end = clip.length.has_value() ? s.timing.toSamples (clip.at + *clip.length) : forever;
 
-            if (clip.length.has_value())
-                clipPlayer.end = s.timing.toSamples (clip.at + *clip.length);
-            else if (! clip.loop)
-                clipPlayer.end = clipPlayer.start + clipPlayer.audio->getNumSamples();
+            if (clip.hasNotes())
+            {
+                if (clip.loop && s.timing.toSamples (clip.loopBeats) < 1)
+                    throw Failure (setting + ".clips[" + juce::String (static_cast<int> (i)) + "].loop is shorter than one sample");
 
-            player->clips.push_back (std::move (clipPlayer));
+                if (end == forever && ! clip.loop)
+                    end = s.timing.toSamples (clip.at + clip.notesEnd());
+
+                player->midi.add (clip, end);
+            }
+            else
+            {
+                const auto audio = cache.get (clip.file, options.sampleRate, warnings);
+
+                if (end == forever && ! clip.loop)
+                    end = start + audio->getNumSamples();
+
+                player->clips.push_back ({ .audio = audio, .start = start, .end = end, .loop = clip.loop });
+                hasAudio = true;
+            }
+
+            s.lastClipEnd = std::max (s.lastClipEnd, end);
         }
 
-        player->plugins = loadChain (track, "tracks[" + juce::String (static_cast<int> (index)) + "]",
-                                     options, s.transport, startBeat, warnings);
+        for (const auto& controller : track.controllers)
+            player->midi.add (controller, s.timing);
+
+        player->plugins = loadChain (track, setting, hasAudio, options, s.transport, startBeat, warnings);
+        connectMidi (player->plugins, player->midi, track, setting);
 
         const auto [left, right] = levelsFor (track.gainDb, track.pan);
         player->fader.reset (left, right);
@@ -728,7 +1109,7 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
         s.tracks.push_back (std::move (player));
     }
 
-    s.master = loadChain (scenario.master, "master", options, s.transport, startBeat, warnings);
+    s.master = loadChain (scenario.master, "master", true, options, s.transport, startBeat, warnings);
 
     const auto masterLevel = levelsFor (scenario.master.gainDb, 0.0).first;
     s.masterFader.reset (masterLevel, masterLevel);
@@ -789,8 +1170,16 @@ int Session::process (juce::AudioBuffer<float>& output, int startSample, int num
         track.sound.clear (0, numSamples);
 
         if (s.playing)
+        {
             for (const auto& clip : track.clips)
                 clip.addTo (track.sound, s.position, numSamples);
+
+            track.midi.play (s.position, numSamples, s.timing);
+        }
+        else
+        {
+            track.midi.stop();
+        }
 
         runChain (track.plugins, track.sound, numSamples, beat);
     }
@@ -891,20 +1280,7 @@ int Session::getLatency() const { return impl->latency; }
 
 std::optional<Session::Position> Session::getLastClipEnd() const
 {
-    Position lastEnd = 0;
-
-    for (const auto& track : impl->tracks)
-    {
-        for (const auto& clip : track->clips)
-        {
-            if (clip.end == forever)
-                return std::nullopt;
-
-            lastEnd = std::max (lastEnd, clip.end);
-        }
-    }
-
-    return lastEnd;
+    return impl->lastClipEnd == forever ? std::nullopt : std::optional<Position> (impl->lastClipEnd);
 }
 
 std::vector<PluginReport> Session::getPluginReports() const

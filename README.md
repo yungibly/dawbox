@@ -414,8 +414,8 @@ src/engine/       everything that plays a scenario, shared by the tool, the
   AudioFile       reading audio for a session, writing WAV
 src/cli/          the dawbox command
 src/app/          the window: audio output, dialogs, plugin editor windows
-  icon/           the app's icon: the artwork (art.png), and make.swift, which
-                  puts it on its background to make icon.png
+  icon/           the app's icon, in Apple's layered format: three plain shapes
+                  and a gradient. Xcode's Icon Composer opens it
   ui/             the page the window shows: plain HTML, CSS and JavaScript,
                   with a stand-in (mock.js) for previewing it in a browser
 tests/            EngineTests.cpp, and probe/: a plugin that reports what its

@@ -95,7 +95,8 @@ juce_add_gui_app(dawbox_app
     PRODUCT_NAME "dawbox"
     COMPANY_NAME "dawbox"
     BUNDLE_ID "dev.dawbox.app"
-    ICON_BIG "src/app/icon/icon.png"
+    # The whole path: with a relative one JUCE only warns, and there is no icon.
+    ICON_COMPOSER_BUNDLE "${CMAKE_SOURCE_DIR}/src/app/icon/AppIcon.icon"
     NEEDS_WEB_BROWSER TRUE
     NEEDS_CURL FALSE)
 
@@ -104,6 +105,11 @@ juce_add_gui_app(dawbox_app
 # copies as well.
 set_target_properties(dawbox_app PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app.noindex")
+
+# The icon is put in the app when the app is linked, so a changed icon has to
+# link it again.
+file(GLOB_RECURSE DAWBOX_ICON_FILES "${CMAKE_SOURCE_DIR}/src/app/icon/AppIcon.icon/*")
+set_property(TARGET dawbox_app APPEND PROPERTY LINK_DEPENDS ${DAWBOX_ICON_FILES})
 
 # The page is three small files, embedded as they are: no bundler, no build step.
 juce_add_binary_data(dawbox_ui

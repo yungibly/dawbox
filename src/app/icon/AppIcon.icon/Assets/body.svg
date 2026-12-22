@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The box's two sides, a little see-through (set in icon.json). -->
+  <path fill="#fff" fill-rule="evenodd" d="M282 612.86A8 8 0 0 1 292.85 605.38L412.3 650.94A20 20 0 0 0 435.56 644.06L489.16 570.86A6 6 0 0 1 500 574.4L500 766A12 12 0 0 1 483.72 777.22L311.61 711.58A46 46 0 0 1 282 668.6Z"/>
+  <path fill="#fff" fill-rule="evenodd" d="M742 668.6A46 46 0 0 1 712.39 711.58L540.28 777.22A12 12 0 0 1 524 766L524 574.4A6 6 0 0 1 534.84 570.86L588.44 644.06A20 20 0 0 0 611.7 650.94L731.15 605.38A8 8 0 0 1 742 612.86Z"/>
+</svg>

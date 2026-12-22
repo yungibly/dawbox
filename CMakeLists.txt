@@ -154,6 +154,10 @@ target_link_libraries(dawbox_app
 # signed again as a whole app (still for this Mac only), which is what macOS
 # expects of something in /Applications.
 #
+# The copy is dated now. ditto keeps the date of the app's folder, which is from
+# when the build folder was first made, however often it is built since. To macOS
+# that can be the app it knew already, and it goes on showing that one's icon.
+#
 # Mac only: /Applications, ditto and codesign are all the Mac's.
 if(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     set(DAWBOX_INSTALLED_APP "/Applications/dawbox.app")
@@ -163,6 +167,7 @@ if(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${DAWBOX_INSTALLING_APP}"
         COMMAND ditto "$<TARGET_BUNDLE_DIR:dawbox_app>" "${DAWBOX_INSTALLING_APP}"
         COMMAND codesign --force --sign - "${DAWBOX_INSTALLING_APP}"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${DAWBOX_INSTALLING_APP}"
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${DAWBOX_INSTALLED_APP}"
         COMMAND "${CMAKE_COMMAND}" -E rename "${DAWBOX_INSTALLING_APP}" "${DAWBOX_INSTALLED_APP}"
         COMMENT "Putting dawbox.app in /Applications"

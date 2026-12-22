@@ -176,34 +176,34 @@ juce::String indexed (const juce::String& list, int index)
 }
 
 //==============================================================================
-AutomationLane toAutomationLane (const juce::String& param, const juce::var& value, const juce::String& where)
+/** Reads something drawn over time, a list of [beat, value] points, into beat
+    order. `toValue (value, where)` reads each point's value. */
+template <typename Point, typename ToValue>
+std::vector<Point> toPoints (const juce::var& value, const juce::String& where, ToValue&& toValue)
 {
-    AutomationLane lane;
-    lane.param = param;
+    std::vector<Point> points;
+    const auto& list = toList (value, where);
 
-    const auto& points = toList (value, where);
-
-    if (points.isEmpty())
+    if (list.isEmpty())
         throw Failure (where + " needs at least one point, written [beat, value]");
 
-    for (int i = 0; i < points.size(); ++i)
+    for (int i = 0; i < list.size(); ++i)
     {
         const auto pointWhere = indexed (where, i);
-        const auto& pair = toList (points.getReference (i), pointWhere);
+        const auto& pair = toList (list.getReference (i), pointWhere);
 
         if (pair.size() != 2)
             throw Failure (pointWhere + " must be a pair, written [beat, value]");
 
-        lane.points.push_back ({ toPosition (pair.getReference (0), pointWhere + " (the beat)"),
-                                 toParamValue (pair.getReference (1), pointWhere + " (the value)") });
+        points.push_back ({ toPosition (pair.getReference (0), pointWhere + " (the beat)"),
+                            toValue (pair.getReference (1), pointWhere + " (the value)") });
     }
 
     // Stable, so two points on the same beat keep the order they were written
     // in: that is how a sudden jump is drawn.
-    std::stable_sort (lane.points.begin(), lane.points.end(),
-                      [] (const AutomationPoint& a, const AutomationPoint& b) { return a.beat < b.beat; });
+    std::stable_sort (points.begin(), points.end(), [] (const Point& a, const Point& b) { return a.beat < b.beat; });
 
-    return lane;
+    return points;
 }
 
 PluginSlot toPluginSlot (const juce::var& value, const juce::String& where, const juce::File& base)
@@ -223,8 +223,9 @@ PluginSlot toPluginSlot (const juce::var& value, const juce::String& where, cons
 
     if (const auto* automation = reader.find ("automation"))
         for (const auto& lane : toSettings (*automation, reader.path ("automation")))
-            slot.automation.push_back (toAutomationLane (lane.name.toString(), lane.value,
-                                                         reader.path ("automation") + "." + lane.name.toString()));
+            slot.automation.push_back ({ lane.name.toString(),
+                                         toPoints<AutomationPoint> (lane.value, reader.path ("automation") + "." + lane.name.toString(),
+                                                                    toParamValue) });
 
     if (const auto* sidechain = reader.find ("sidechain"))
         slot.sidechain = toText (*sidechain, reader.path ("sidechain"));
@@ -248,12 +249,100 @@ std::vector<PluginSlot> toPluginSlots (Reader& reader, const juce::File& base)
     return slots;
 }
 
+//==============================================================================
+const juce::StringArray noteLetters { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+
+/** A note's name, with middle C (60) as C3: the way Logic and Ableton Live
+    count octaves. */
+juce::String noteName (int number)
+{
+    return noteLetters[number % 12] + juce::String (number / 12 - 2);
+}
+
+/** Reads a note as MIDI numbers it, or by its name: "C3", "F#2", "Bb-1". */
+int toNoteNumber (const juce::var& value, const juce::String& where)
+{
+    if (! value.isString())
+        return toWholeNumberWithin (value, 0, 127, where);
+
+    const auto name = value.toString();
+    const auto letter = noteLetters.indexOf (name.substring (0, 1), true);
+    const auto accidental = name.substring (1, 2);
+    const auto semitones = accidental == "#" ? 1 : accidental == "b" ? -1 : 0;
+    const auto octave = name.substring (semitones == 0 ? 1 : 2);
+
+    if (letter < 0 || octave.isEmpty() || octave != juce::String (octave.getIntValue()))
+        throw Failure (where + " is \"" + name + "\", which is not a note. Write its MIDI number, from 0 to 127, or its name and octave,"
+                               " such as \"C3\" (middle C, number 60), \"F#2\" or \"Bb4\"");
+
+    const auto number = letter + semitones + 12 * (octave.getIntValue() + 2);
+
+    if (number < 0 || number > 127)
+        throw Failure (where + " is \"" + name + "\", which MIDI has no number for: notes go from " + noteName (0) + " to " + noteName (127));
+
+    return number;
+}
+
+Note toNote (const juce::var& value, const juce::String& where)
+{
+    Reader reader (value, where);
+    Note note;
+
+    note.number = toNoteNumber (reader.require ("note"), reader.path ("note"));
+
+    if (const auto* at = reader.find ("at"))
+        note.at = toPosition (*at, reader.path ("at"));
+
+    if (const auto* length = reader.find ("length"))
+        note.length = toLength (*length, reader.path ("length"));
+
+    if (const auto* velocity = reader.find ("velocity"))
+        note.velocity = toWholeNumberWithin (*velocity, 1, 127, reader.path ("velocity"));
+
+    reader.finish();
+    return note;
+}
+
+/** Reads what a clip of notes adds to the settings every clip has. */
+void readNotes (Clip& clip, const juce::var& notes, const juce::var* loop, const Reader& reader)
+{
+    const auto& list = toList (notes, reader.path ("notes"));
+
+    if (list.isEmpty())
+        throw Failure (reader.path ("notes") + " needs at least one note, written { \"note\": \"C3\" }");
+
+    for (int i = 0; i < list.size(); ++i)
+        clip.notes.push_back (toNote (list.getReference (i), indexed (reader.path ("notes"), i)));
+
+    if (loop == nullptr)
+        return;
+
+    // An audio file has a length to go round. Notes have none, and guessing
+    // one (to the last note's end, to the next bar) would often be wrong.
+    if (loop->isBool())
+        throw Failure (reader.path ("loop") + " must be a number for a clip of notes: how many beats of it go round, such as 4");
+
+    clip.loop = true;
+    clip.loopBeats = toLength (*loop, reader.path ("loop"));
+
+    for (size_t i = 0; i < clip.notes.size(); ++i)
+        if (clip.notes[i].at >= clip.loopBeats)
+            throw Failure (indexed (reader.path ("notes"), static_cast<int> (i)) + ".at is " + juce::String (clip.notes[i].at)
+                           + ", but the clip goes round every " + juce::String (clip.loopBeats) + " beats, so it would never play");
+}
+
 Clip toClip (const juce::var& value, const juce::String& where, const juce::File& base)
 {
     Reader reader (value, where);
     Clip clip;
 
-    clip.file = base.getChildFile (toText (reader.require ("file"), reader.path ("file")));
+    const auto* file = reader.find ("file");
+    const auto* notes = reader.find ("notes");
+    const auto* loop = reader.find ("loop");
+
+    if ((file == nullptr) == (notes == nullptr))
+        throw Failure (where + (file == nullptr ? " needs \"file\", for a clip of audio, or \"notes\""
+                                                : " has both \"file\" and \"notes\". A clip is one or the other: use two"));
 
     if (const auto* at = reader.find ("at"))
         clip.at = toPosition (*at, reader.path ("at"));
@@ -261,11 +350,50 @@ Clip toClip (const juce::var& value, const juce::String& where, const juce::File
     if (const auto* length = reader.find ("length"))
         clip.length = toLength (*length, reader.path ("length"));
 
-    if (const auto* loop = reader.find ("loop"))
-        clip.loop = toBool (*loop, reader.path ("loop"));
+    if (notes != nullptr)
+    {
+        readNotes (clip, *notes, loop, reader);
+    }
+    else
+    {
+        clip.file = base.getChildFile (toText (*file, reader.path ("file")));
+
+        if (loop != nullptr)
+            clip.loop = toBool (*loop, reader.path ("loop"));
+    }
 
     reader.finish();
     return clip;
+}
+
+//==============================================================================
+juce::String controllerName (int number)
+{
+    return number == ControllerLane::pitchBend ? juce::String ("pitchBend")
+         : number == ControllerLane::pressure  ? juce::String ("pressure")
+                                               : juce::String (number);
+}
+
+ControllerLane toControllerLane (const juce::String& name, const juce::var& value, const juce::String& controllers)
+{
+    const auto named = name == "pitchBend" || name == "pressure";
+
+    ControllerLane lane;
+    lane.number = name == "pitchBend" ? ControllerLane::pitchBend
+                : name == "pressure"  ? ControllerLane::pressure
+                                      : name.getIntValue();
+
+    if (! named && (name != juce::String (lane.number) || lane.number < 0 || lane.number > 119))
+        throw Failure (controllers + " has \"" + name + "\", which is not a controller. It takes \"pitchBend\", \"pressure\","
+                                     " or a controller's MIDI number from \"0\" to \"119\", such as \"1\" for the mod wheel");
+
+    lane.points = toPoints<ControllerPoint> (value, controllers + "." + name, [&lane] (const juce::var& point, const juce::String& where)
+    {
+        return lane.number == ControllerLane::pitchBend ? toNumberWithin (point, -1.0, 1.0, where)
+                                                        : static_cast<double> (toWholeNumberWithin (point, 0, 127, where));
+    });
+
+    return lane;
 }
 
 Track toTrack (const juce::var& value, const juce::String& where, const juce::File& base, int number)
@@ -292,6 +420,10 @@ Track toTrack (const juce::var& value, const juce::String& where, const juce::Fi
             track.clips.push_back (toClip (list.getReference (i), indexed (reader.path ("clips"), i), base));
     }
 
+    if (const auto* controllers = reader.find ("controllers"))
+        for (const auto& lane : toSettings (*controllers, reader.path ("controllers")))
+            track.controllers.push_back (toControllerLane (lane.name.toString(), lane.value, reader.path ("controllers")));
+
     track.plugins = toPluginSlots (reader, base);
 
     reader.finish();
@@ -315,6 +447,17 @@ Track toMaster (const juce::var& value, const juce::File& base)
 }
 
 } // namespace
+
+//==============================================================================
+double Clip::notesEnd() const
+{
+    double end = 0.0;
+
+    for (const auto& note : notes)
+        end = juce::jmax (end, note.at + note.length);
+
+    return end;
+}
 
 //==============================================================================
 Scenario Scenario::load (const juce::File& file)
@@ -571,6 +714,70 @@ juce::var pair (const juce::var& first, const juce::var& second)
     return juce::Array<juce::var> { first, second };
 }
 
+juce::var toVar (const Note& note)
+{
+    const Note defaults;
+    auto* object = new juce::DynamicObject();
+    object->setProperty ("note", noteName (note.number));
+
+    if (! juce::exactlyEqual (note.at, defaults.at))
+        object->setProperty ("at", note.at);
+
+    if (! juce::exactlyEqual (note.length, defaults.length))
+        object->setProperty ("length", note.length);
+
+    if (note.velocity != defaults.velocity)
+        object->setProperty ("velocity", note.velocity);
+
+    return object;
+}
+
+juce::var toVar (const Clip& clip, const juce::File& base)
+{
+    auto* object = new juce::DynamicObject();
+
+    if (! clip.hasNotes())
+        object->setProperty ("file", pathFor (clip.file, base));
+
+    if (! juce::exactlyEqual (clip.at, 0.0))
+        object->setProperty ("at", clip.at);
+
+    if (clip.length.has_value())
+        object->setProperty ("length", *clip.length);
+
+    if (clip.loop)
+        object->setProperty ("loop", clip.hasNotes() ? juce::var (clip.loopBeats) : juce::var (true));
+
+    if (clip.hasNotes())
+    {
+        juce::Array<juce::var> notes;
+
+        for (const auto& note : clip.notes)
+            notes.add (toVar (note));
+
+        object->setProperty ("notes", notes);
+    }
+
+    return object;
+}
+
+juce::var toVar (const std::vector<ControllerLane>& controllers)
+{
+    auto* object = new juce::DynamicObject();
+
+    for (const auto& lane : controllers)
+    {
+        juce::Array<juce::var> points;
+
+        for (const auto& point : lane.points)
+            points.add (pair (point.beat, point.value));
+
+        object->setProperty (controllerName (lane.number), points);
+    }
+
+    return object;
+}
+
 juce::var toVar (const std::vector<PluginSlot>& slots, const juce::File& base)
 {
     juce::Array<juce::var> list;
@@ -673,24 +880,13 @@ juce::String Scenario::toJson (const juce::File& baseDirectory) const
         juce::Array<juce::var> clipList;
 
         for (const auto& clip : track.clips)
-        {
-            auto* clipObject = new juce::DynamicObject();
-            clipObject->setProperty ("file", pathFor (clip.file, baseDirectory));
-
-            if (! juce::exactlyEqual (clip.at, 0.0))
-                clipObject->setProperty ("at", clip.at);
-
-            if (clip.length.has_value())
-                clipObject->setProperty ("length", *clip.length);
-
-            if (clip.loop)
-                clipObject->setProperty ("loop", true);
-
-            clipList.add (clipObject);
-        }
+            clipList.add (toVar (clip, baseDirectory));
 
         if (! clipList.isEmpty())
             object->setProperty ("clips", clipList);
+
+        if (! track.controllers.empty())
+            object->setProperty ("controllers", toVar (track.controllers));
 
         if (! track.plugins.empty())
             object->setProperty ("plugins", toVar (track.plugins, baseDirectory));

@@ -1,8 +1,8 @@
 // dawbox: a small host for testing plugins, driven from the command line.
 //
 //   dawbox render <scenario.json> <out.wav>
-//       Plays a scenario (tempo, loop, tracks of audio with plugins on them)
-//       and writes what comes out of the master.
+//       Plays a scenario (tempo, loop, tracks of audio and notes with plugins
+//       on them) and writes what comes out of the master.
 //   dawbox params <plugin.vst3>
 //       Lists a plugin's parameters, with the IDs scenarios refer to them by.
 //
@@ -118,6 +118,9 @@ int render (const juce::StringArray& args)
 
         if (plugin.sidechain.isNotEmpty())
             entry->setProperty ("sidechain", plugin.sidechain);
+
+        if (plugin.playsMidi)
+            entry->setProperty ("playsMidi", true);
 
         entry->setProperty ("params", settingsToVar (plugin.params));
         plugins.add (entry);

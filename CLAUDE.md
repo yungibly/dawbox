@@ -52,7 +52,8 @@ owns the engine, the architecture and correctness.
   drew, and quits:
   `DAWBOX_SELFTEST=1 build/dev/app.noindex/dawbox.app/Contents/MacOS/dawbox <scenario.json>`.
   `DAWBOX_SELFTEST=audio` also opens the audio output, silently, and reports
-  on it. `DAWBOX_SELFTEST=editor` also opens the first plugin's editor.
+  on it. `DAWBOX_SELFTEST=editor` also opens the first plugin's editor
+  and presses Space in its window.
   `DAWBOX_SELFTEST=reload` opens that editor, then gives the plugin's file a
   new date, as a rebuild would, and reports whether dawbox switched to it and
   put the editor back. Run that one on a scratch copy of a plugin in `out/`.

@@ -12,7 +12,8 @@
 //   DAWBOX_UI_DIR=<repo>/src/app/ui                    serves the page from disk: edit, press Cmd-R
 //   DAWBOX_SELFTEST=1                                  no audio device; reports what the page drew, then quits
 //   DAWBOX_SELFTEST=audio                              the same, but opens the audio output too (silently) and reports on it
-//   DAWBOX_SELFTEST=editor                             the same as 1, but also opens the first plugin's editor window
+//   DAWBOX_SELFTEST=editor                             the same as 1, but also opens the first plugin's editor window and presses
+//                                                      Space in it, which has to play and then stop
 //   DAWBOX_SELFTEST=reload                             the same as editor, then gives that plugin's file a new date, as a
 //                                                      rebuild would, and reports whether dawbox switched to it
 //   DAWBOX_SELFTEST=notes                              the same as 1, but first opens the first clip of notes on the page, adds a
@@ -111,6 +112,32 @@ public:
 };
 
 //==============================================================================
+/** The space bar plays and stops from a plugin's window too, as in a DAW, when
+    the plugin has no use for it and gives it back.
+
+    Every window listens: JUCE hands a key to the component of its own that had
+    the focus last, and a plugin's view is none of them, so a key from a plugin's
+    window can arrive at the main one. (The page there keeps its own to itself.) */
+class SpaceBar final : public juce::KeyListener
+{
+public:
+    explicit SpaceBar (std::function<void()> whenPressed) : onPress (std::move (whenPressed)) {}
+
+    using KeyListener::keyPressed;
+
+    bool keyPressed (const juce::KeyPress& key, juce::Component*) override
+    {
+        if (key != juce::KeyPress (juce::KeyPress::spaceKey))
+            return false;
+
+        onPress();
+        return true;
+    }
+
+private:
+    std::function<void()> onPress;
+};
+
 /** A plugin's own editor, in a window of its own. */
 class PluginWindow final : public juce::DocumentWindow
 {
@@ -196,6 +223,7 @@ public:
                 .withEventListener ("log", [] (const juce::var& message) { std::cerr << "[page] " << message.toString() << std::endl; }));
 
         window = std::make_unique<MainWindow> (*page);
+        window->addKeyListener (&spaceBar);
         page->goToURL (juce::WebBrowserComponent::getResourceProviderRoot());
 
         // The output opens at whatever rate the device is already running at,
@@ -543,7 +571,9 @@ private:
         if (plugin == nullptr)
             throw dawbox::Failure ("There is no plugin there to open");
 
-        pluginWindows[key] = std::make_unique<PluginWindow> (*plugin, plugin->getName(), [this, key] { pluginWindows.erase (key); });
+        auto& opened = pluginWindows[key];
+        opened = std::make_unique<PluginWindow> (*plugin, plugin->getName(), [this, key] { pluginWindows.erase (key); });
+        opened->addKeyListener (&spaceBar);
     }
 
     //==========================================================================
@@ -562,6 +592,23 @@ private:
         for (const auto& [key, pluginWindow] : pluginWindows)
             std::cout << "[selftest] editor: " << pluginWindow->getName() << ", " << pluginWindow->getContentComponent()->getWidth()
                       << " by " << pluginWindow->getContentComponent()->getHeight() << std::endl;
+
+        // Space as macOS gives it to a plugin's window once the plugin has let it go.
+        if (environment ("DAWBOX_SELFTEST") == "editor" && ! pluginWindows.empty())
+        {
+            const auto isPlayingAfter = [this] (int modifiers)
+            {
+                pluginWindows.begin()->second->getPeer()->handleKeyPress ({ juce::KeyPress::spaceKey, modifiers, ' ' });
+                return static_cast<bool> (controller.getMeters()["playing"]);
+            };
+
+            const auto first = isPlayingAfter (0), withShift = isPlayingAfter (juce::ModifierKeys::shiftModifier), second = isPlayingAfter (0);
+
+            std::cout << "[selftest] space in the plugin's window: " << (first ? "plays" : "does not play") << ", "
+                      << (withShift ? "" : "does something with Shift too, ") << (second ? "does not stop" : "stops") << std::endl;
+
+            selfTestFailed = ! first || ! withShift || second;
+        }
 
         if (environment ("DAWBOX_SELFTEST") == "reload")
         {
@@ -611,6 +658,7 @@ private:
     std::atomic<int> callbacks { 0 };
 
     std::unique_ptr<Page> page;
+    SpaceBar spaceBar { [this] { run (command ("toggle")); } };
     std::unique_ptr<MainWindow> window;
     std::map<std::pair<int, int>, std::unique_ptr<PluginWindow>> pluginWindows;
     std::unique_ptr<juce::FileChooser> chooser;

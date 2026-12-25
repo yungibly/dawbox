@@ -65,8 +65,9 @@ This section is about the Mac, the only place the window has been used.
 Open dawbox from Applications, the Dock or Spotlight, add a loop with
 **+ Add audio** or an instrument with **+ Add instrument**, and press Space.
 
-- **Transport**: play and stop (Space), back to the start, the loop on or off
-  and where it runs, the tempo. Click the ruler to move the playhead.
+- **Transport**: play and stop (Space, also from a plugin's window), back to
+  the start, the loop on or off and where it runs, the tempo. Click the ruler
+  to move the playhead.
 - **Each track**: a gain fader, a pan, a level meter, its clips on the
   timeline, and its plugins. Double-click a fader to put it back to the
   middle, or a name to change it.

@@ -1,0 +1,49 @@
+name: Build and test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang ninja-build ccache libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgl-dev libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth
+      - name: macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install ninja ccache
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ matrix.os }}-dev-${{ github.sha }}
+          restore-keys: ${{ matrix.os }}-dev-
+      - name: Compile the host and test plugins
+        run: |
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          ccache --max-size=500M
+          cmake --preset dev -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset dev --parallel 3
+          ccache --show-stats
+      - run: ctest --preset dev

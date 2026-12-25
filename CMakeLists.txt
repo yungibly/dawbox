@@ -10,7 +10,7 @@ if(CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_CXX_COMPILER A
     set(CMAKE_CXX_COMPILER clang++)
 endif()
 
-project(dawbox VERSION 0.1.0 LANGUAGES C CXX)
+project(dawbox VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -82,6 +82,7 @@ target_include_directories(dawbox_engine
 #===============================================================================
 add_executable(dawbox src/cli/Main.cpp)
 target_link_libraries(dawbox PRIVATE dawbox_engine)
+target_compile_definitions(dawbox PRIVATE DAWBOX_VERSION="${PROJECT_VERSION}")
 
 #===============================================================================
 # The window
@@ -138,7 +139,8 @@ target_link_libraries(dawbox_app
     PRIVATE
         dawbox_ui
         juce::juce_audio_formats
-        juce::juce_audio_utils
+        juce::juce_audio_devices
+        juce::juce_audio_processors
         juce::juce_gui_extra
     PUBLIC
         juce::juce_recommended_config_flags

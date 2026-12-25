@@ -6,6 +6,19 @@
 # of one plugin from different branches would be, to test loading them side by
 # side. They differ in their sidechain input: stereo, none, and mono. ProbeSynth
 # is a plugin of its own from the same source: an instrument.
+# Only Probe.cpp and the VST3 wrappers differ between probes. Compile the
+# large, identical JUCE modules once, with the same visibility as a plugin.
+add_library(probe_juce STATIC)
+set_target_properties(probe_juce PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+target_link_libraries(probe_juce PRIVATE juce::juce_audio_processors juce::juce_recommended_config_flags)
+target_compile_definitions(probe_juce
+    PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 DONT_SET_USING_JUCE_NAMESPACE=1
+    INTERFACE $<TARGET_PROPERTY:probe_juce,COMPILE_DEFINITIONS>)
+target_include_directories(probe_juce INTERFACE $<TARGET_PROPERTY:probe_juce,INCLUDE_DIRECTORIES>)
+
 function(dawbox_add_probe target build_number name code is_instrument)
     string(TOLOWER "${name}" bundle_name)
 
@@ -25,15 +38,11 @@ function(dawbox_add_probe target build_number name code is_instrument)
     target_sources(${target} PRIVATE probe/Probe.cpp)
 
     target_compile_definitions(${target} PUBLIC
-        PROBE_BUILD=${build_number}
-        JUCE_WEB_BROWSER=0
-        JUCE_USE_CURL=0
-        JUCE_VST3_CAN_REPLACE_VST2=0
-        DONT_SET_USING_JUCE_NAMESPACE=1)
+        PROBE_BUILD=${build_number})
 
     target_link_libraries(${target}
         PRIVATE
-            juce::juce_audio_processors
+            probe_juce
         PUBLIC
             juce::juce_recommended_config_flags
             juce::juce_recommended_warning_flags)

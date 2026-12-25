@@ -17,6 +17,10 @@
 //
 //   { "do": "setGain", "track": 0, "gain": -3 }    decibels
 //   { "do": "setPan", "track": 0, "pan": -0.5 }    -1 left .. 1 right
+//   { "do": "setMute", "track": 0, "on": true }
+//   { "do": "setSolo", "track": 0, "on": true }
+//   { "do": "setBypass", "track": 0, "slot": 0, "on": true }
+//   { "do": "refreshPlugins" }                     reread the private library
 //   { "do": "renameTrack", "track": 0, "name": "Keys" }
 //   { "do": "addTrack", "file": "..." }            a new track playing this audio file
 //   { "do": "addTrack", "plugin": "..." }          a new track for this instrument, with a clip of notes as addNotes adds
@@ -50,6 +54,7 @@
 #include "PluginLoader.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace dawbox
@@ -84,6 +89,32 @@ double numberOf (const juce::var& command, const char* key, double lowest, doubl
                        + juce::String (lowest) + " and " + juce::String (highest));
 
     return number;
+}
+
+bool switchValue (const juce::var& command)
+{
+    if (! command["on"].isBool())
+        throw Failure (nameOf (command) + " needs on, true or false");
+
+    return static_cast<bool> (command["on"]);
+}
+
+// A fixed-size envelope of both channels, made once for each live source.
+juce::String envelope (const juce::AudioBuffer<float>& audio)
+{
+    constexpr int bins = 512;
+    std::array<unsigned char, bins> peaks {};
+    const auto size = static_cast<juce::int64> (audio.getNumSamples());
+
+    for (int i = 0; i < bins && size > 0; ++i)
+    {
+        const auto start = static_cast<int> (i * size / bins);
+        const auto end = static_cast<int> ((i + 1) * size / bins);
+        const auto peak = audio.getMagnitude (start, juce::jmax (1, end - start));
+        peaks[static_cast<size_t> (i)] = static_cast<unsigned char> (std::round (255.0f * std::min (1.0f, peak)));
+    }
+
+    return juce::String::toHexString (peaks.data(), bins, 0);
 }
 
 juce::File fileOf (const juce::var& command, const char* key)
@@ -269,6 +300,8 @@ void Controller::replaceSession (const Scenario& next, std::optional<double> sta
 
     fresh.reset();  // the old session and its plugins go here, outside the lock
 
+    cache.releaseUnused();
+    std::erase_if (waveforms, [] (const auto& item) { return item.first.expired(); });
     document = next;
     warnings = freshWarnings;
     loadedStamps = stampsOnDisk();
@@ -310,6 +343,20 @@ bool Controller::havePluginsChangedOnDisk()
 
     reportedStamps = now;
     return true;
+}
+
+bool Controller::usesPlugin (const juce::File& bundle) const
+{
+    const auto id = bundle.getFileIdentifier();
+    const auto uses = [&] (const Track& track)
+    {
+        return std::any_of (track.plugins.begin(), track.plugins.end(), [&] (const PluginSlot& slot)
+        {
+            return slot.path == bundle || (id != 0 && slot.path.getFileIdentifier() == id);
+        });
+    };
+
+    return uses (document.master) || std::any_of (document.tracks.begin(), document.tracks.end(), uses);
 }
 
 juce::AudioPluginInstance* Controller::getPlugin (int track, int slot)
@@ -445,7 +492,7 @@ void Controller::handle (const juce::var& command)
 
     //==========================================================================
     // Mixer
-    else if (what == "setGain" || what == "setPan")
+    else if (what == "setGain" || what == "setPan" || what == "setMute" || what == "setSolo")
     {
         const auto index = trackIndex (command);
         auto& track = index == -1 ? document.master : document.tracks[static_cast<size_t> (index)];
@@ -453,12 +500,34 @@ void Controller::handle (const juce::var& command)
         if (what == "setGain")
             track.gainDb = numberOf (command, "gain", -120.0, 24.0);
         else if (index == -1)
-            throw Failure ("The master has no pan");
+            throw Failure ("The master has no " + what.substring (3).toLowerCase());
+        else if (what == "setMute")
+            track.mute = switchValue (command);
+        else if (what == "setSolo")
+            track.solo = switchValue (command);
         else
             track.pan = numberOf (command, "pan", -1.0, 1.0);
 
-        session->setGain (index, track.gainDb, track.pan);
+        session->setMix (document);
         dirty = true;
+    }
+    else if (what == "setBypass")
+    {
+        const auto track = trackIndex (command);
+        auto& plugins = trackFor (document, command).plugins;
+        const auto slot = static_cast<int> (numberOf (command, "slot", 0.0, 1.0e6));
+
+        if (slot >= static_cast<int> (plugins.size()))
+            throw Failure ("That track has no plugin in slot " + juce::String (slot) + ", counted from 0");
+
+        const auto on = switchValue (command);
+        plugins[static_cast<size_t> (slot)].bypass = on;
+        session->setBypass (track, slot, on);
+        dirty = true;
+    }
+    else if (what == "refreshPlugins")
+    {
+        inventory.reset();
     }
     else if (what == "renameTrack")
     {
@@ -516,7 +585,7 @@ void Controller::handle (const juce::var& command)
         if (isInstrument)
         {
             track.clips.push_back (clipToStartFrom());
-            track.plugins.push_back ({ .path = source });
+            track.plugins.emplace_back().path = source;
 
             if (setsLoop)
                 next.loop = std::pair { track.clips[0].at, track.clips[0].at + track.clips[0].notesEnd() };
@@ -525,7 +594,7 @@ void Controller::handle (const juce::var& command)
         {
             juce::StringArray ignored;
             const auto audio = cache.get (source, options.sampleRate, ignored);
-            track.clips.push_back ({ .file = source });
+            track.clips.emplace_back().file = source;
 
             // Whole beats when the file is close to them, which it is when the
             // tempo matches.
@@ -574,7 +643,7 @@ void Controller::handle (const juce::var& command)
     else if (what == "addPlugin")
     {
         auto next = withLiveStates();
-        trackFor (next, command).plugins.push_back ({ .path = fileOf (command, "path") });
+        trackFor (next, command).plugins.emplace_back().path = fileOf (command, "path");
         replaceSession (next, std::nullopt);
         dirty = true;
     }
@@ -731,6 +800,14 @@ void Controller::save (const juce::File& destination)
     if (! folder.createDirectory())
         throw Failure ("Can't create the folder: " + folder.getFullPathName());
 
+    // A loop created here needs a finite render length when opened in
+    // the CLI. Keep explicit render instructions written by the user.
+    if (toWrite.loop && ! toWrite.renderBeats && juce::exactlyEqual (toWrite.renderFrom, 0.0))
+    {
+        toWrite.renderFrom = toWrite.loop->first;
+        toWrite.renderBeats = toWrite.loop->second - toWrite.loop->first;
+    }
+
     // Each plugin's state goes in a file of its own beside the scenario.
     const auto writeStates = [&] (Track& track, const juce::String& label)
     {
@@ -758,7 +835,10 @@ void Controller::save (const juce::File& destination)
     if (! destination.replaceWithText (toWrite.toJson (folder)))
         throw Failure ("Can't write: " + destination.getFullPathName());
 
-    document = toWrite;
+    // Continue following the loop on the next save in this session.
+    toWrite.renderBeats = document.renderBeats;
+    toWrite.renderFrom = document.renderFrom;
+    document = std::move (toWrite);
     file = destination;
     dirty = false;
 }
@@ -783,6 +863,7 @@ juce::var Controller::getState() const
             plugin->setProperty ("version", report.version);
             plugin->setProperty ("path", slot.path.getFullPathName());
             plugin->setProperty ("latency", report.latencySamples);
+            plugin->setProperty ("bypass", slot.bypass);
             plugin->setProperty ("takesMidi", report.takesMidi);
 
             // Whether a track can feed it, and the name of the one that does.
@@ -804,6 +885,7 @@ juce::var Controller::getState() const
     for (const auto& track : document.tracks)
     {
         juce::Array<juce::var> clips;
+        size_t audioIndex = 0;
 
         for (const auto& clip : track.clips)
         {
@@ -811,22 +893,31 @@ juce::var Controller::getState() const
             // length has none: it plays to the end of whatever is shown.
             std::optional<double> length = clip.length;
 
-            if (! length.has_value() && ! clip.loop && clip.hasNotes())
+            auto* object = new juce::DynamicObject();
+
+            if (! clip.hasNotes())
             {
+                const auto audio = session->getAudio (tracks.size(), audioIndex++);
+                auto& wave = waveforms[audio];
+
+                if (wave.isEmpty())
+                    wave = envelope (*audio);
+
+                const auto beats = session->toBeats (audio->getNumSamples());
+                object->setProperty ("wave", wave);
+                object->setProperty ("sourceLength", beats);
+
+                if (! length && ! clip.loop)
+                    length = beats;
+            }
+            else if (! length && ! clip.loop)
                 length = clip.notesEnd();
-            }
-            else if (! length.has_value() && ! clip.loop)
-            {
-                juce::StringArray ignored;
-                length = cache.get (clip.file, options.sampleRate, ignored)->getNumSamples() / (options.sampleRate * 60.0 / document.tempo);
-            }
 
             if (length.has_value())
                 lastClipEnd = juce::jmax (lastClipEnd, clip.at + *length);
 
             const auto numNotes = static_cast<int> (clip.notes.size());
 
-            auto* object = new juce::DynamicObject();
             object->setProperty ("name", ! clip.hasNotes() ? clip.file.getFileName()
                                        : numNotes == 0     ? juce::String ("no notes")
                                                            : juce::String (numNotes) + (numNotes == 1 ? " note" : " notes"));
@@ -851,6 +942,8 @@ juce::var Controller::getState() const
         object->setProperty ("name", track.name);
         object->setProperty ("gain", track.gainDb);
         object->setProperty ("pan", track.pan);
+        object->setProperty ("mute", track.mute);
+        object->setProperty ("solo", track.solo);
         object->setProperty ("clips", clips);
         object->setProperty ("plugins", describePlugins (track));
         tracks.add (object);
@@ -870,19 +963,26 @@ juce::var Controller::getState() const
     const auto bar = beatsPerBar (document);
     const auto furthest = juce::jmax (lastClipEnd, shownLoop.has_value() ? shownLoop->second : 0.0, bar);
 
-    juce::Array<juce::var> available;
-
-    for (const auto& plugin : listInstalledPlugins())
+    if (! inventory)
     {
-        auto* object = new juce::DynamicObject();
-        object->setProperty ("name", plugin.name);
-        object->setProperty ("label", plugin.label);
-        object->setProperty ("path", plugin.path.getFullPathName());
-        object->setProperty ("mayBeInstrument", plugin.mayBeInstrument);
-        available.add (object);
+        inventory.emplace();
+        inventoryError.clear();
+
+        try
+        {
+            for (const auto& plugin : listInstalledPlugins())
+                inventory->add (describeInstalledPlugin (plugin));
+        }
+        catch (const Failure& failure)
+        {
+            inventoryError = failure.what();
+        }
     }
 
     juce::Array<juce::var> warningList;
+
+    if (inventoryError.isNotEmpty())
+        warningList.add (inventoryError);
 
     for (const auto& warning : warnings)
         warningList.add (warning);
@@ -900,7 +1000,7 @@ juce::var Controller::getState() const
     state->setProperty ("tracks", tracks);
     state->setProperty ("master", master);
     state->setProperty ("pluginFolder", folder.getFullPathName());
-    state->setProperty ("available", available);
+    state->setProperty ("available", *inventory);
     state->setProperty ("warnings", warningList);
     return state;
 }

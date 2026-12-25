@@ -1,4 +1,5 @@
 #include "PluginLoader.h"
+#include "PrivateFolder.h"
 
 // The window is built with JUCE's full plugin hosting, which can open a
 // plugin's editor. The command line tool and the tests are built without it.
@@ -32,6 +33,14 @@ juce::File loadedCopiesFolder()
     if (const auto chosen = juce::SystemStats::getEnvironmentVariable ("DAWBOX_LOADED", {}); chosen.isNotEmpty())
         return juce::File::getCurrentWorkingDirectory().getChildFile (chosen);
 
+    if (const auto brew = brewFolder(); brew != juce::File())
+    {
+        // One private directory per host process. Quitting removes every
+        // loaded copy. After a crash the keg still owns the leftovers.
+        static const juce::TemporaryFile live (brew.getChildFile (".loaded"));
+        return live.getFile();
+    }
+
    #if JUCE_LINUX
     // On disk, in the user's cache folder. The temporary folder on Linux is
     // often kept in memory, and is small.
@@ -63,7 +72,8 @@ juce::File privateCopyOf (const juce::File& bundle)
     return copy;
 }
 
-/** The files in a bundle that are the plugin's code. */
+} // namespace
+
 juce::Array<juce::File> binariesOf (const juce::File& bundle)
 {
    #if JUCE_LINUX
@@ -79,6 +89,9 @@ juce::Array<juce::File> binariesOf (const juce::File& bundle)
     return bundle.getChildFile ("Contents/MacOS").findChildFiles (juce::File::findFiles, false);
    #endif
 }
+
+namespace
+{
 
 /** When a file was last written, in milliseconds. */
 juce::int64 lastWritten (const juce::File& file)

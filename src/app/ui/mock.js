@@ -25,9 +25,23 @@ if (typeof window.__JUCE__ === 'undefined') {
     sidechain,
     takesMidi: name === 'Synth',
     mayBeInstrument: name === 'Synth',
+    bypass: false,
+    kind: name === 'Synth' ? 'instrument' : 'effect',
+    status: 'present',
+    managed: true,
+    build: '1',
   });
 
-  const clip = (name, at, length, loop = false) => ({ name, at, length, loop });
+  // Stand-in for the peaks the engine measures when it loads an audio file.
+  const clip = (name, at, length, loop = false) => {
+    const sourceLength = length ?? 4;
+    const wave = Array.from({ length: 512 }, (_, i) => {
+      const phase = (i * sourceLength / 512) % 1;
+      const envelope = name === 'keys.wav' ? 0.14 + 0.45 * (1 - phase) : Math.exp(-8 * phase) + 0.26 * Math.exp(-13 * (phase % 0.25));
+      return Math.round(190 * envelope * (0.7 + 0.3 * Math.sin(i * 39))).toString(16).padStart(2, '0');
+    }).join('');
+    return { name, at, length, loop, sourceLength, wave };
+  };
 
   // A clip of notes is named after how many it holds. It goes round every
   // `round` beats, if it has that, and without a length ends with its last note.
@@ -70,6 +84,7 @@ if (typeof window.__JUCE__ === 'undefined') {
     warnings: [],
   };
 
+  for (const track of state.tracks) Object.assign(track, { mute: false, solo: false });
   let playing = false;
   let beat = 0;
   let added = 0;
@@ -116,6 +131,25 @@ if (typeof window.__JUCE__ === 'undefined') {
     setTempo: (command) => (state.tempo = command.tempo),
     setGain: (command) => (trackFor(command).gain = command.gain),
     setPan: (command) => (trackFor(command).pan = command.pan),
+    setMute: (command) => (trackFor(command).mute = command.on),
+    setSolo: (command) => (trackFor(command).solo = command.on),
+    setBypass: (command) => (trackFor(command).plugins[command.slot].bypass = command.on),
+    new() {
+      histories.clear();
+      playing = false;
+      beat = 0;
+      Object.assign(state, { file: '', name: 'Untitled', unsaved: false, tempo: 120, length: 4,
+        loop: { on: false, start: 0, end: 16 }, tracks: [], master: { gain: 0, plugins: [] } });
+    },
+    refreshPlugins() {},
+    chooseInstall(command) {
+      const chosen = plugin('New build', command.label);
+      state.available = state.available.filter((each) => each.path !== chosen.path);
+      state.available.push(chosen);
+    },
+    removeInstalled(command) {
+      state.available = state.available.filter((item) => item.name !== command.name || item.label !== command.label);
+    },
     removePlugin: (command) => trackFor(command).plugins.splice(command.slot, 1),
 
     // A sidechain names the track that feeds it, so it follows a rename and
@@ -157,7 +191,7 @@ if (typeof window.__JUCE__ === 'undefined') {
     addTrack(command) {
       const chosen = state.available.find((available) => available.path === command.plugin);
       if (state.tracks.length === 0) state.loop = { on: true, start: 0, end: 32 };
-      state.tracks.push({ name: chosen.name, gain: 0, pan: 0, clips: [heldNote()], plugins: [{ ...chosen }] });
+      state.tracks.push({ name: chosen.name, mute: false, solo: false, gain: 0, pan: 0, clips: [heldNote()], plugins: [{ ...chosen }] });
       setLength();
     },
 
@@ -183,7 +217,12 @@ if (typeof window.__JUCE__ === 'undefined') {
     },
 
     // What the app would do after its dialogs.
-    chooseAudio: () => state.tracks.push({ name: `loop ${++added}`, gain: 0, pan: 0, clips: [clip(`loop ${added}.wav`, 0, 8)], plugins: [] }),
+    chooseAudio() {
+      if (!state.tracks.length && !state.loop.on) state.loop = { on: true, start: 0, end: 8 };
+      state.tracks.push({ name: `loop ${++added}`, gain: 0, pan: 0, mute: false, solo: false,
+        clips: [clip(`loop ${added}.wav`, 0, 8)], plugins: [] });
+      setLength();
+    },
     chooseInstrument: () => commands.addTrack({ plugin: plugin('Synth').path }),
     choosePlugin: (command) => trackFor(command).plugins.push(plugin('Chosen')),
     chooseSaveAs: () => (state.unsaved = false),
@@ -192,7 +231,7 @@ if (typeof window.__JUCE__ === 'undefined') {
     showPluginFolder: () => {},
   };
 
-  const quiet = new Set(['play', 'stop', 'toggle', 'locate', 'save', 'reload', 'chooseSaveAs', 'chooseOpen', 'openEditor', 'showPluginFolder', 'holdKey']);
+  const quiet = new Set(['new', 'chooseInstall', 'removeInstalled', 'refreshPlugins', 'play', 'stop', 'toggle', 'locate', 'save', 'reload', 'chooseSaveAs', 'chooseOpen', 'openEditor', 'showPluginFolder', 'holdKey']);
 
   function run(command) {
     let problem = '';
@@ -234,7 +273,8 @@ if (typeof window.__JUCE__ === 'undefined') {
       if (state.loop.on && beat >= state.loop.end) beat = state.loop.start + (beat - state.loop.end);
     }
 
-    const level = (track) => (playing ? 10 ** (track.gain / 20) * (0.25 + 0.25 * Math.abs(Math.sin(beat * Math.PI))) : 0);
+    const soloing = state.tracks.some((track) => track.solo);
+    const level = (track) => (playing && !track.mute && (!soloing || track.solo) ? 10 ** (track.gain / 20) * (0.25 + 0.25 * Math.abs(Math.sin(beat * Math.PI))) : 0);
 
     emit('meters', {
       playing,

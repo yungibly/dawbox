@@ -213,6 +213,9 @@ PluginSlot toPluginSlot (const juce::var& value, const juce::String& where, cons
 
     slot.path = base.getChildFile (toText (reader.require ("path"), reader.path ("path")));
 
+    if (const auto* bypass = reader.find ("bypass"))
+        slot.bypass = toBool (*bypass, reader.path ("bypass"));
+
     if (const auto* state = reader.find ("state"))
         slot.state = base.getChildFile (toText (*state, reader.path ("state")));
 
@@ -403,6 +406,12 @@ Track toTrack (const juce::var& value, const juce::String& where, const juce::Fi
 
     if (const auto* pan = reader.find ("pan"))
         track.pan = toNumberWithin (*pan, -1.0, 1.0, reader.path ("pan"));
+
+    if (const auto* mute = reader.find ("mute"))
+        track.mute = toBool (*mute, reader.path ("mute"));
+
+    if (const auto* solo = reader.find ("solo"))
+        track.solo = toBool (*solo, reader.path ("solo"));
 
     if (const auto* clips = reader.find ("clips"))
     {
@@ -796,6 +805,9 @@ juce::var toVar (const std::vector<PluginSlot>& slots, const juce::File& base)
         auto* object = new juce::DynamicObject();
         object->setProperty ("path", pathFor (slot.path, base));
 
+        if (slot.bypass)
+            object->setProperty ("bypass", true);
+
         if (slot.state != juce::File())
             object->setProperty ("state", pathFor (slot.state, base));
 
@@ -882,6 +894,12 @@ juce::String Scenario::toJson (const juce::File& baseDirectory) const
 
         if (! juce::exactlyEqual (track.gainDb, 0.0))
             object->setProperty ("gain", track.gainDb);
+
+        if (track.mute)
+            object->setProperty ("mute", true);
+
+        if (track.solo)
+            object->setProperty ("solo", true);
 
         if (! juce::exactlyEqual (track.pan, 0.0))
             object->setProperty ("pan", track.pan);

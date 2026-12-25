@@ -6,11 +6,11 @@
 namespace dawbox
 {
 
-RenderResult render (const Scenario& scenario)
+RenderInfo renderTo (const Scenario& scenario, const RenderSink& sink)
 {
     using Position = Session::Position;
 
-    RenderResult result;
+    RenderInfo result;
     result.sampleRate = scenario.sampleRate;
     result.blockSize = scenario.blockSize;
 
@@ -51,8 +51,8 @@ RenderResult render (const Scenario& scenario)
     if (played <= 0)
         throw Failure ("render.beats is too short to cover a single sample");
 
-    if (played + tail > static_cast<Position> (scenario.sampleRate * 3600.0))
-        throw Failure ("This render would be over an hour long, which is more than dawbox holds in memory. Shorten render.beats or render.tail");
+    if (played > static_cast<Position> (scenario.sampleRate * 3600.0) - tail)
+        throw Failure ("This render would be over an hour long. Shorten render.beats or render.tail");
 
     // A plugin that reports latency hands its sound back that many samples
     // late. The session lines the tracks up with each other; what is left is
@@ -62,8 +62,10 @@ RenderResult render (const Scenario& scenario)
     result.playedSamples = static_cast<int> (played);
     result.tailSamples = static_cast<int> (tail);
     result.latencySamples = latency;
-    result.audio.setSize (2, static_cast<int> (played + tail));
-    result.audio.clear();
+    result.plugins = session.getPluginReports();
+
+    if (! sink)
+        return result;
 
     //==========================================================================
     // Play. The transport runs for `played` samples, going round the loop if
@@ -84,16 +86,34 @@ RenderResult render (const Scenario& scenario)
         const auto destination = done - latency;
         const auto skipped = static_cast<int> (std::clamp<Position> (-destination, 0, numSamples));
 
-        for (int channel = 0; channel < 2 && skipped < numSamples; ++channel)
-            result.audio.copyFrom (channel, static_cast<int> (destination + skipped), block, channel, skipped, numSamples - skipped);
+        if (skipped < numSamples)
+        {
+            const juce::AudioBuffer<float> output (block.getArrayOfWritePointers(), 2, skipped, numSamples - skipped);
+            sink (result, static_cast<int> (destination + skipped), output);
+        }
 
         done += numSamples;
     }
 
-    result.plugins = session.getPluginReports();
     result.warnings.addArray (session.getLatencyChanges());
 
     return result;
+}
+
+RenderResult render (const Scenario& scenario)
+{
+    juce::AudioBuffer<float> audio;
+
+    auto result = renderTo (scenario, [&] (const RenderInfo& info, int offset, const juce::AudioBuffer<float>& block)
+    {
+        if (offset == 0)
+            audio.setSize (2, info.samples());
+
+        for (int channel = 0; channel < 2; ++channel)
+            audio.copyFrom (channel, offset, block, channel, 0, block.getNumSamples());
+    });
+
+    return { std::move (result), std::move (audio) };
 }
 
 } // namespace dawbox

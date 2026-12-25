@@ -1,4 +1,4 @@
-// dawbox, the window. The open scenario plays through the Mac's audio output,
+// dawbox, the window. The open scenario plays through the current audio output,
 // and a small page shows it: transport, tracks, faders, plugins.
 //
 // Nearly nothing is decided here. The Controller (src/engine) holds the session
@@ -21,6 +21,7 @@
 
 #include <engine/Controller.h>
 #include <engine/PluginFolder.h>
+#include <engine/PluginLoader.h>
 
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -29,6 +30,8 @@
 #include "UiData.h"
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <iostream>
 #include <map>
 
@@ -254,6 +257,11 @@ public:
     void shutdown() override
     {
         stopTimer();
+        if (installing.valid())
+        {
+            installer.kill();
+            installing.wait();
+        }
         devices.removeAudioCallback (this);
         devices.closeAudioDevice();
         chooser.reset();
@@ -320,7 +328,28 @@ private:
             sendState();
         }
 
-        emit ("meters", controller.getMeters());
+        finishInstall();
+        if (pageReady && ! window->isMinimised() && (metersDirty || decayTicks > 0 || ticks % 6 == 0))
+        {
+            // Don't send a message to the web view 30 times a second at rest.
+            const auto meters = controller.getMeters();
+            auto active = static_cast<bool> (meters["playing"]) || static_cast<float> (meters["master"]) > 0.001f;
+
+            for (const auto& peak : *meters["peaks"].getArray())
+                active = active || static_cast<float> (peak) > 0.001f;
+
+            // The meter falls by 1.5 dB per tick over a 66 dB range.
+            if (active)
+                decayTicks = 45;
+
+            if (decayTicks > 0 || metersDirty)
+                emit ("meters", meters);
+
+            if (! active && decayTicks > 0)
+                --decayTicks;
+
+            metersDirty = false;
+        }
 
         // About once a second: has a plugin in the session been rebuilt?
         if (++ticks % 30 == 0 && controller.havePluginsChangedOnDisk())
@@ -336,8 +365,14 @@ private:
         for (const auto& [key, pluginWindow] : pluginWindows)
             open[key] = pluginWindow->getPosition();
 
-        run (command ("reloadPlugins"));
+        if (! attempt ([&] { controller.handle (command ("reloadPlugins")); }))
+        {
+            sendState();
+            return;
+        }
+
         ++reloads;
+        controller.handle (command ("refreshPlugins"));
 
         for (const auto& [key, position] : open)
         {
@@ -349,7 +384,7 @@ private:
         }
 
         if (problem.isEmpty())
-            emit ("notice", "A plugin was rebuilt: the new build is now playing.");
+            emit ("notice", "Rebuilt plugin loaded. Settings restored.");
 
         sendState();
     }
@@ -365,12 +400,13 @@ private:
 
     void sendState()
     {
+        metersDirty = true;
         const auto state = controller.getState();
         emit ("state", state);
 
         window->setName ("dawbox: " + state["name"].toString() + (controller.hasUnsavedChanges() ? " (edited)" : ""));
 
-        if (problem.isNotEmpty())
+        if (pageReady && problem.isNotEmpty())
             emit ("problem", std::exchange (problem, {}));
     }
 
@@ -427,22 +463,25 @@ private:
 
         const juce::File bundle (controller.getState()["tracks"][0]["plugins"][0]["path"].toString());
 
-        for (const auto& binary : bundle.getChildFile ("Contents/MacOS").findChildFiles (juce::File::findFiles, false))
+        for (const auto& binary : dawbox::binariesOf (bundle))
             binary.setLastModificationTime (juce::Time::getCurrentTime());
     }
 
     /** Runs something that may fail, and tells the page if it did. */
     template <typename Action>
-    void attempt (Action&& action)
+    bool attempt (Action&& action)
     {
         try
         {
             action();
+            return true;
         }
         catch (const std::exception& failure)
         {
             problem = failure.what();
             std::cerr << "dawbox: " << failure.what() << std::endl;
+            selfTestFailed = selfTest;
+            return false;
         }
     }
 
@@ -454,7 +493,7 @@ private:
 
         // Opening another session, or reloading this one, throws away what
         // hasn't been saved: ask first.
-        if ((what == "chooseOpen" || what == "open" || what == "reload") && controller.hasUnsavedChanges() && ! mayDiscardChanges && ! selfTest)
+        if ((what == "chooseOpen" || what == "open" || what == "reload" || what == "new") && controller.hasUnsavedChanges() && ! mayDiscardChanges && ! selfTest)
         {
             question = juce::NativeMessageBox::showScopedAsync (
                 juce::MessageBoxOptions()
@@ -481,7 +520,7 @@ private:
                     run (command ("open", { { "path", chosen.getFullPathName() } }), true);  // already asked
                 });
             else if (what == "chooseSaveAs" || (what == "save" && controller.getFile() == juce::File()))
-                saveThen ([] {});
+                saveThen ([] {}, true);
             else if (what == "chooseAudio")
                 choose ("Add audio", "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.m4a;*.caf", false, [this] (const juce::File& chosen)
                 {
@@ -497,13 +536,23 @@ private:
                 {
                     run (command ("addTrack", { { "plugin", chosen.getFullPathName() } }));
                 });
+            else if (what == "chooseInstall")
+                choose ("Install a private VST3 copy", "*.vst3", false, [this, label = fromPage["label"].toString()] (const juce::File& chosen)
+                {
+                    attempt ([&] { startInstall (chosen, label); });
+                    sendState();
+                });
+            else if (what == "removeInstalled")
+                askToRemove (fromPage["name"].toString(), fromPage["label"].toString());
             else if (what == "openEditor")
                 showEditor (fromPage["track"].toString() == "master" ? -1 : static_cast<int> (fromPage["track"]),
                             static_cast<int> (fromPage["slot"]));
             else if (what == "showPluginFolder")
             {
-                dawbox::pluginFolder().createDirectory();
-                dawbox::pluginFolder().startAsProcess();
+                const auto folder = dawbox::checkedPluginFolder();
+
+                if (! folder.createDirectory() || ! folder.startAsProcess())
+                    throw dawbox::Failure ("Cannot open " + folder.getFullPathName());
             }
             else
                 controller.handle (fromPage);
@@ -513,6 +562,105 @@ private:
     }
 
     //==========================================================================
+    // Validate an install in the CLI so a plugin that crashes on load
+    // cannot take an unsaved session down with it.
+    void startInstall (const juce::File& source, const juce::String& label)
+    {
+        if (installing.valid())
+            throw dawbox::Failure ("Wait for the current plugin install to finish.");
+
+        auto folder = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getParentDirectory();
+
+       #if JUCE_MAC
+        const auto helpers = folder.getSiblingFile ("Helpers");
+        folder = helpers.getChildFile ("dawbox").existsAsFile()
+                     ? helpers : folder.getParentDirectory().getParentDirectory().getParentDirectory();
+       #endif
+
+        if (folder.getFileName() == "app.noindex")
+            folder = folder.getParentDirectory();
+
+        const auto tool = folder.getChildFile ("dawbox");
+        juce::StringArray args { tool.getFullPathName(), "--json", "install", source.getFullPathName() };
+
+        if (label.isNotEmpty())
+            args.addArray ({ "--as", label });
+
+        if (! tool.existsAsFile() || ! installer.start (args, juce::ChildProcess::wantStdOut))
+            throw dawbox::Failure ("Cannot start " + tool.getFullPathName());
+
+        installStarted = juce::Time::getMillisecondCounter();
+        installing = std::async (std::launch::async, [this] { return installer.readAllProcessOutput(); });
+        emit ("notice", "Checking " + source.getFileName());
+    }
+
+    void finishInstall()
+    {
+        if (! installing.valid())
+            return;
+
+        if (juce::Time::getMillisecondCounter() - installStarted > 60000)
+            installer.kill();
+
+        if (installing.wait_for (std::chrono::seconds (0)) != std::future_status::ready || installer.isRunning())
+            return;
+
+        attempt ([this]
+        {
+            const auto reply = juce::JSON::parse (installing.get());
+            if (reply.hasProperty ("error"))
+                throw dawbox::Failure (reply["error"].toString());
+            if (installer.getExitCode() != 0 || ! reply.hasProperty ("name"))
+                throw dawbox::Failure ("Could not verify the plugin. Check the build with dawbox params.");
+
+            controller.handle (command ("refreshPlugins"));
+            emit ("notice", "Installed " + reply["name"].toString());
+        });
+
+        sendState();
+    }
+
+    void askToRemove (const juce::String& name, const juce::String& label)
+    {
+        for (const auto& copy : dawbox::listInstalledPlugins())
+        {
+            if (copy.name != name || copy.label != label || ! copy.managed)
+                continue;
+
+            const auto id = copy.path.getFileIdentifier();
+            question = juce::NativeMessageBox::showScopedAsync (
+                juce::MessageBoxOptions()
+                    .withIconType (juce::MessageBoxIconType::WarningIcon)
+                    .withTitle ("Remove this installed copy?")
+                    .withMessage (copy.path.getFullPathName() + "\n\nSaved scenarios using this build will need it installed again.")
+                    .withButton ("Remove", 1)
+                    .withButton ("Cancel", 0)
+                    .withAssociatedComponent (window.get()),
+                [this, copy, id] (int answer)
+                {
+                    if (answer != 1)
+                        return;
+
+                    attempt ([&]
+                    {
+                        if (id != copy.path.getFileIdentifier())
+                            throw dawbox::Failure ("This build changed. Refresh the library and try again.");
+
+                        if (controller.usesPlugin (copy.path))
+                            throw dawbox::Failure ("Remove this build from the open scenario first.");
+
+                        dawbox::removePlugin (copy.name, copy.label);
+                        controller.handle (command ("refreshPlugins"));
+                        emit ("notice", "Removed " + copy.name);
+                    });
+                    sendState();
+                });
+            return;
+        }
+
+        throw dawbox::Failure ("This build is no longer managed by dawbox. Refresh the library.");
+    }
+
     // Dialogs and windows.
 
     void choose (const juce::String& title, const juce::String& pattern, bool saving, std::function<void (const juce::File&)> whenChosen)
@@ -520,13 +668,23 @@ private:
         const auto startIn = controller.getFile() != juce::File() ? controller.getFile().getParentDirectory()
                                                                   : juce::File::getSpecialLocation (juce::File::userHomeDirectory);
 
-        chooser = std::make_unique<juce::FileChooser> (title, startIn, pattern);
+        // A VST3 is a folder on Linux. The native file picker navigates
+        // into it instead of selecting it, so use JUCE's directory mode.
+       #if JUCE_LINUX
+        const auto directory = pattern == "*.vst3";
+       #else
+        constexpr bool directory = false;
+       #endif
+        chooser = std::make_unique<juce::FileChooser> (title, startIn, pattern, ! directory);
 
-        const auto flags = juce::FileBrowserComponent::canSelectFiles
-                         | (saving ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
-                                   : juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectMultipleItems);
+        auto flags = directory ? juce::FileBrowserComponent::canSelectDirectories : juce::FileBrowserComponent::canSelectFiles;
+        int mode = saving ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
+                          : juce::FileBrowserComponent::openMode;
 
-        chooser->launchAsync (flags, [use = std::move (whenChosen)] (const juce::FileChooser& finished)
+        if (title == "Add audio")
+            mode |= juce::FileBrowserComponent::canSelectMultipleItems;
+
+        chooser->launchAsync (flags | mode, [use = std::move (whenChosen)] (const juce::FileChooser& finished)
         {
             for (const auto& chosen : finished.getResults())
                 use (chosen);
@@ -535,9 +693,9 @@ private:
 
     /** Saves, asking where if the session has no file yet, and carries on only
         once it is saved. */
-    void saveThen (std::function<void()> afterwards)
+    void saveThen (std::function<void()> afterwards, bool saveAs = false)
     {
-        if (controller.getFile() != juce::File())
+        if (! saveAs && controller.getFile() != juce::File())
         {
             run (command ("save"));
 
@@ -607,7 +765,7 @@ private:
             std::cout << "[selftest] space in the plugin's window: " << (first ? "plays" : "does not play") << ", "
                       << (withShift ? "" : "does something with Shift too, ") << (second ? "does not stop" : "stops") << std::endl;
 
-            selfTestFailed = ! first || ! withShift || second;
+            selfTestFailed |= ! first || ! withShift || second;
         }
 
         if (environment ("DAWBOX_SELFTEST") == "reload")
@@ -618,14 +776,14 @@ private:
             std::cout << "[selftest] reload: switched to the new build " << reloads << " time(s), expected 1; the editor "
                       << (cameBack ? "came back where it was" : "did not come back where it was") << std::endl;
 
-            selfTestFailed = reloads != 1 || ! cameBack;
+            selfTestFailed |= reloads != 1 || ! cameBack;
         }
 
         if (environment ("DAWBOX_SELFTEST") == "notes")
         {
             const auto notesNow = countNotes();
             std::cout << "[selftest] notes: " << notesBefore << " before one was added on the page, " << notesNow << " after" << std::endl;
-            selfTestFailed = notesNow != notesBefore + 1;
+            selfTestFailed |= notesNow != notesBefore + 1;
         }
 
         if (problem.isNotEmpty())
@@ -668,6 +826,11 @@ private:
     int ticks = 0;
     int reloads = 0;  // how many times a rebuilt plugin has been switched to
     bool pageReady = false;
+    int decayTicks = 0;
+    bool metersDirty = true;
+    juce::ChildProcess installer;
+    std::future<juce::String> installing;
+    juce::uint32 installStarted = 0;
 
     bool selfTest = false;
     bool selfTestFailed = false;

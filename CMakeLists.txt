@@ -168,6 +168,9 @@ if(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     add_custom_target(install-app
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${DAWBOX_INSTALLING_APP}"
         COMMAND ditto "$<TARGET_BUNDLE_DIR:dawbox_app>" "${DAWBOX_INSTALLING_APP}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${DAWBOX_INSTALLING_APP}/Contents/Helpers"
+        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:dawbox>" "${DAWBOX_INSTALLING_APP}/Contents/Helpers/dawbox"
+        COMMAND codesign --force --sign - "${DAWBOX_INSTALLING_APP}/Contents/Helpers/dawbox"
         COMMAND codesign --force --sign - "${DAWBOX_INSTALLING_APP}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${DAWBOX_INSTALLING_APP}"
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${DAWBOX_INSTALLED_APP}"
@@ -175,7 +178,7 @@ if(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
         COMMENT "Putting dawbox.app in /Applications"
         VERBATIM)
 
-    add_dependencies(install-app dawbox_app)
+    add_dependencies(install-app dawbox_app dawbox)
 endif()
 
 #===============================================================================

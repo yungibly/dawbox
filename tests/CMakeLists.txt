@@ -63,20 +63,38 @@ add_executable(dawbox_tests EngineTests.cpp)
 target_link_libraries(dawbox_tests PRIVATE dawbox_engine)
 add_dependencies(dawbox_tests ProbeA_VST3 ProbeB_VST3 ProbeC_VST3 ProbeSynth_VST3)
 
-if(APPLE)
-    target_compile_definitions(dawbox_tests PRIVATE
-        DAWBOX_PROBE_A="$<TARGET_BUNDLE_DIR:ProbeA_VST3>"
-        DAWBOX_PROBE_B="$<TARGET_BUNDLE_DIR:ProbeB_VST3>"
-        DAWBOX_PROBE_C="$<TARGET_BUNDLE_DIR:ProbeC_VST3>"
-        DAWBOX_PROBE_SYNTH="$<TARGET_BUNDLE_DIR:ProbeSynth_VST3>")
-else()
-    # Off the Mac a .vst3 is a plain folder that CMake does not know as a
-    # bundle, so JUCE is asked where it put it.
-    target_compile_definitions(dawbox_tests PRIVATE
-        DAWBOX_PROBE_A="$<GENEX_EVAL:$<TARGET_PROPERTY:ProbeA_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>"
-        DAWBOX_PROBE_B="$<GENEX_EVAL:$<TARGET_PROPERTY:ProbeB_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>"
-        DAWBOX_PROBE_C="$<GENEX_EVAL:$<TARGET_PROPERTY:ProbeC_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>"
-        DAWBOX_PROBE_SYNTH="$<GENEX_EVAL:$<TARGET_PROPERTY:ProbeSynth_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>")
-endif()
+# Reuse the exact same bundle locations for C++ and CLI integration tests.
+function(probe_path out target)
+    if(APPLE)
+        set(${out} "$<TARGET_BUNDLE_DIR:${target}_VST3>" PARENT_SCOPE)
+    else()
+        set(${out} "$<GENEX_EVAL:$<TARGET_PROPERTY:${target}_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>" PARENT_SCOPE)
+    endif()
+endfunction()
 
+probe_path(probe_a ProbeA)
+probe_path(probe_b ProbeB)
+probe_path(probe_c ProbeC)
+probe_path(synth ProbeSynth)
+
+target_compile_definitions(dawbox_tests PRIVATE
+    DAWBOX_PROBE_A="${probe_a}"
+    DAWBOX_PROBE_B="${probe_b}"
+    DAWBOX_PROBE_C="${probe_c}"
+    DAWBOX_PROBE_SYNTH="${synth}")
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME engine COMMAND dawbox_tests)
+add_test(NAME cli COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/cli.py"
+         "$<TARGET_FILE:dawbox>" "${probe_a}")
+add_test(NAME library COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/library.py"
+         "$<TARGET_FILE:dawbox>" "${probe_a}" "${probe_b}" "${synth}")
+
+# The native self-tests never start the audio device. They require a real
+# window server or xvfb-run on Linux, so they're opt-in for headless builds.
+option(DAWBOX_TEST_WINDOW "Exercise the native web view, reload and editors" OFF)
+if(DAWBOX_TEST_WINDOW)
+    add_test(NAME window COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/window.py"
+             "$<TARGET_FILE:dawbox>" "${probe_a}" "${synth}")
+    set_tests_properties(window PROPERTIES TIMEOUT 150)
+endif()

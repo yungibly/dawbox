@@ -35,6 +35,12 @@ function(dawbox_add_probe target build_number name code is_instrument)
         IS_MIDI_EFFECT FALSE
         COPY_PLUGIN_AFTER_BUILD FALSE)
 
+    # JUCE's default shared-code dependency pulls juce_audio_processors
+    # sources into every plugin. Substitute our common archive. The VST3
+    # target still builds its own format wrapper and manifest.
+    get_target_property(deps ${target} LINK_LIBRARIES)
+    list(REMOVE_ITEM deps juce::juce_audio_plugin_client)
+    set_property(TARGET ${target} PROPERTY LINK_LIBRARIES "${deps}")
     target_sources(${target} PRIVATE probe/Probe.cpp)
 
     target_compile_definitions(${target} PUBLIC

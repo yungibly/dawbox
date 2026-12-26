@@ -284,6 +284,11 @@ Test options
 Use - to read a scenario from stdin, relative to the current directory.
 Reports are JSON. Put --json first for compact reports and structured errors.
 Exit 0 on success, 1 on error, 2 on failed checks.
+
+Copyright (C) 2026 Dawbox contributors. This program comes without warranty.
+You may modify and redistribute it under the GNU AGPL version 3.
+https://www.gnu.org/licenses/agpl-3.0.html
+https://github.com/yungibly/dawbox/releases/tag/v)" DAWBOX_VERSION R"(
 )";
 
 // Keep stdout clean for callers parsing one JSON object, even when a plugin

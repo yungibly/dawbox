@@ -12,16 +12,21 @@ can resolve to a different, system-registered copy.
 
 ## Get started
 
-The [Homebrew formula](docs/releasing.md) builds the window and CLI from
-pinned source. Install Xcode on macOS or the [Linux development packages](#setting-up-on-a-new-machine)
-first. The initial build takes several minutes. For a manual build, replace
-`dawbox` below with `build/release/dawbox`.
+Homebrew installs a [prebuilt window and CLI](https://github.com/yungibly/dawbox/releases/latest)
+for Apple Silicon and Intel Macs, or Arm64 and x86-64 Linux. Use a current
+Homebrew. On Linux the window needs a desktop with X11 or XWayland, WebKitGTK
+4.1, GTK 3 and ALSA. On Ubuntu 24.04 run
+`sudo apt install libwebkit2gtk-4.1-0 libasound2t64`. The CLI runs headlessly.
 
 ```sh
 brew install yungibly/tap/dawbox
 dawbox gui
 dawbox gui session.json
 ```
+
+If you installed the source candidate, quit Dawbox and run `brew update`
+and `brew upgrade dawbox`. The upgrade keeps your private plugin copies.
+For a [manual build](#setting-up-on-a-new-machine), use `build/release/dawbox`.
 
 Choose **Add audio**, select a loop, then use **+ Plugin** on the track to pick
 a VST3. For an instrument, **Add instrument** creates a track with a held C3.
@@ -438,6 +443,9 @@ build/, out/      generated; not committed
 
 ## Setting up on a new machine
 
+These steps are for building from source. Use a recursive Git checkout or
+the **dawbox-source.tar.gz** asset from the [release](https://github.com/yungibly/dawbox/releases).
+It includes JUCE, so skip the submodule command when using that archive.
 Source builds need Python 3 for tests. On a Mac, install Xcode plus the following tools.
 
 ```bash
@@ -470,6 +478,14 @@ note tests. Run `xvfb-run -a ctest --preset dev` on a headless Linux machine.
 The optional Mac target `cmake --build --preset release --target install-app`
 puts a separate copy in `/Applications`.
 
-JUCE offers [AGPLv3 and commercial terms](external/JUCE/LICENSE.md).
-The [release workflow](docs/releasing.md) requires a project licence before
-publishing binaries.
+## Licence
+
+Copyright © 2026 Dawbox contributors. You may modify and redistribute
+Dawbox under the [GNU Affero General Public License version 3 only](LICENSE)
+(`AGPL-3.0-only`). Dawbox comes without warranty.
+
+We use [JUCE](https://github.com/juce-framework/JUCE) under AGPLv3. The
+[release workflow](docs/releasing.md) packages the complete corresponding
+source alongside the binaries. Each binary archive includes the licence and
+the bundled libraries’ notices in `docs/THIRD-PARTY.txt`. In Homebrew, find
+these files under `$(brew --prefix dawbox)/share/doc/dawbox`.

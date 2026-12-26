@@ -6,73 +6,107 @@
     <link rel="stylesheet" href="style.css">
   </head>
   <body>
+    <!-- Use the same icons on every platform, even when a font substitutes emoji. -->
+    <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+      <defs>
+        <path id="box-icon" d="M3 10l9 4 9-4 2 4-8 3-3-3-3 3-8-3zM4 15v4l8 3 8-3v-4M12 15v7M6 7V5m3 3V3m3 6V1m3 7V4m3 3V6"/>
+        <path id="arrow-icon" d="M6 9l6 6 6-6"/>
+        <path id="open-icon" d="M3 19V5h7l2 3h8v3M3 19l3-8h16l-3 8z"/>
+        <path id="save-icon" d="M4 4h13l3 3v13H4zM8 4v6h8V4M8 20v-6h8v6"/>
+        <path id="reload-icon" d="M4 11a8 8 0 1 1 2 6M4 5v6h6"/>
+        <path id="loop-icon" d="M4 12v-2a4 4 0 0 1 4-4h12l-3-3m3 3-3 3M20 12v2a4 4 0 0 1-4 4H4l3 3m-3-3 3-3"/>
+        <path id="audio-icon" d="M3 14v-4m4 8V6m5 16V2m5 15V7m4 7v-4"/>
+        <path id="keys-icon" d="M3 5h18v14H3zM9 5v14m6 0V5M8 5v7h2V5m4 0v7h2V5"/>
+        <path id="plugin-icon" d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/>
+        <path id="power-icon" d="M12 3v9M7 6a8 8 0 1 0 10 0"/>
+        <path id="more-icon" stroke-width="4" d="M4 12h.1M12 12h.1M20 12h.1"/>
+        <path id="close-icon" d="M6 6l12 12M18 6 6 18"/>
+      </defs>
+    </svg>
+
     <header id="bar">
-      <div class="group">
-        <button id="play" class="round" title="Play or stop (Space)"></button>
-        <button id="rewind" class="round" title="Back to the start">&#x23EE;&#xFE0E;</button>
-        <div id="position" title="Bar and beat">1.1</div>
+      <div id="project">
+        <button id="file" title="Scenario menu">
+          <svg class="brand" viewBox="0 0 24 24" aria-hidden="true"><use href="#box-icon"/></svg>
+          <span id="name">Untitled</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#arrow-icon"/></svg>
+        </button>
+        <button id="open" title="Open scenario"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#open-icon"/></svg></button>
+        <button id="save" title="Save"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#save-icon"/></svg></button>
+        <button id="reload" title="Reload from disk"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#reload-icon"/></svg></button>
       </div>
 
-      <div class="group">
-        <label class="check"><input type="checkbox" id="loopOn"> Loop</label>
-        <label>from bar <input type="number" id="loopFrom" min="1" step="1"></label>
-        <label>for <input type="number" id="loopBars" min="0.25" step="0.25"> bars</label>
+      <div id="transport">
+        <button id="rewind" title="Back to the start (Home)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 5v14M18 5 8 12l10 7z"/></svg>
+        </button>
+        <button id="play" title="Play (Space)" aria-label="Play">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 4v16l13-8z"/><rect fill="currentColor" x="6" y="6" width="12" height="12"/></svg>
+        </button>
+        <span id="position" title="Bar and beat">1.1</span>
+        <label title="Tempo in beats per minute"><input type="number" id="tempo" min="20" max="999" step="0.1" aria-label="Tempo"> BPM</label>
+        <span id="signature" title="Time signature"></span>
       </div>
 
-      <div class="group">
-        <label>Tempo <input type="number" id="tempo" min="20" max="999" step="0.1"></label>
+      <div id="loop">
+        <button id="loopOn" aria-label="Loop" title="Loop (L)" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#loop-icon"/></svg><span>Loop</span>
+        </button>
+        <label title="Start bar">From <input type="number" id="loopFrom" min="1" step="1" aria-label="Loop start bar"></label>
+        <label title="Length in bars">for <input type="number" id="loopBars" min="0" step="0.25" aria-label="Loop length in bars"> bars</label>
       </div>
-
-      <div class="spacer"></div>
-
-      <div class="group">
-        <span id="name"></span>
-        <button id="open">Open&hellip;</button>
-        <button id="reload" title="Read the file again, as it is on disk now">Reload</button>
-        <button id="save" title="Save (Cmd-S)">Save</button>
-        <button id="saveAs">Save As&hellip;</button>
-      </div>
+      <div id="tools"><button id="library" title="Manage plugin builds (P)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#plugin-icon"/></svg>Plugins <span id="installed"></span>
+      </button></div>
     </header>
 
     <main id="session">
-      <!-- One block as tall as all the rows, so what is drawn over them (the
-           loop, the playhead) reaches the last row however far that is. -->
       <div id="content">
-      <div class="row" id="ruler-row">
-        <div class="strip"></div>
-        <div class="lane" id="ruler" title="Click to move the playhead"></div>
+        <div class="row" id="ruler-row">
+          <div id="add" class="strip">
+            <button id="addAudio" title="Add an audio track"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#audio-icon"/></svg>Add audio</button>
+            <button id="addInstrument" title="Add an instrument track"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#keys-icon"/></svg>Add instrument</button>
+          </div>
+          <div class="lane" id="ruler" title="Click to seek • Drag to loop">
+            <div id="bars"></div>
+            <div id="brace"></div>
+          </div>
+        </div>
+
+        <div id="tracks"></div>
+
+        <div id="overlay">
+          <div class="loop-shade" id="loop-shade"></div>
+          <div class="playhead" id="playhead"></div>
+        </div>
       </div>
 
-      <div id="tracks"></div>
-
-      <div class="row" id="add-row">
-        <div class="strip"><button id="addAudio">+ Add audio</button> <button id="addInstrument">+ Add instrument</button></div>
-        <div class="lane" id="empty-hint"></div>
-      </div>
-
-      <!-- Drawn over the lanes: the loop's stretch and the playhead. -->
-      <div id="overlay">
-        <div class="loop-shade" id="loop-shade"></div>
-        <div class="playhead" id="playhead"></div>
-      </div>
-      </div>
+      <section id="empty" hidden>
+        <svg class="brand" viewBox="0 0 24 24" aria-hidden="true"><use href="#box-icon"/></svg>
+        <h1>Start a scenario</h1>
+        <p>Loop audio or try an instrument with a held note.</p>
+        <button id="openEmpty"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#open-icon"/></svg>Open scenario…</button>
+      </section>
     </main>
 
-    <!-- The piano roll, for the clip of notes that is open. What is on its left
-         stays there while the rest scrolls sideways under it. -->
-    <section id="notes" hidden>
+    <section id="notes" aria-label="Note editor" hidden>
       <div id="notes-content">
         <div id="notes-side">
           <div id="notes-controls">
             <div class="title">
               <span class="track-name" id="notes-name"></span>
               <span id="notes-count"></span>
-              <button class="x" id="notes-close" title="Close (Esc)">&times;</button>
+              <button class="icon" id="notes-close" title="Close notes (Esc)"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#close-icon"/></svg></button>
             </div>
             <div class="faders" id="velocity"></div>
-            <div id="grid"></div>
-            <p>Click to add a note. Drag it to move it, or drag its end. Double-click it, or press Delete, to remove it.</p>
-            <p>Drag over empty space, or Shift-click, to select several. Cmd-Z undoes. Pinch or Cmd-scroll to zoom.</p>
+            <div id="grid" role="group" aria-label="Snap to grid"></div>
+            <div id="edit-actions">
+              <button id="undo" title="Undo note edit">Undo</button>
+              <button id="redo" title="Redo note edit">Redo</button>
+              <button id="fit" title="Fit the loop in view">Fit loop</button>
+            </div>
+            <p>Click to add. Drag a note or its edge to edit. Double-click to remove.</p>
+            <p>Drag a box to select. Use the arrow keys to move notes.</p>
           </div>
           <div id="keys"></div>
         </div>
@@ -92,9 +126,12 @@
     </section>
 
     <footer class="row" id="master"></footer>
-
-    <div id="status"></div>
-    <div id="menu" hidden></div>
+    <div id="info">
+      <button id="status" aria-live="polite"></button>
+      <span id="sampleRate"></span>
+      <button id="help" title="Keyboard shortcuts (?)">?</button>
+    </div>
+    <div id="menu" role="group" hidden></div>
 
     <script charset="utf-8" src="mock.js"></script>
     <script charset="utf-8" src="notes.js"></script>

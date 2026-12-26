@@ -1,4 +1,5 @@
 #include "PluginLoader.h"
+#include "PrivateFolder.h"
 
 // The window is built with JUCE's full plugin hosting, which can open a
 // plugin's editor. The command line tool and the tests are built without it.
@@ -8,6 +9,7 @@
 
 #if JUCE_LINUX
  #include <sys/stat.h>
+ #include <sys/utsname.h>
 #endif
 
 namespace dawbox
@@ -31,6 +33,14 @@ juce::File loadedCopiesFolder()
 {
     if (const auto chosen = juce::SystemStats::getEnvironmentVariable ("DAWBOX_LOADED", {}); chosen.isNotEmpty())
         return juce::File::getCurrentWorkingDirectory().getChildFile (chosen);
+
+    if (const auto brew = brewFolder(); brew != juce::File())
+    {
+        // One private directory per host process. Quitting removes every
+        // loaded copy. After a crash the keg still owns the leftovers.
+        static const juce::TemporaryFile live (brew.getChildFile (".loaded"));
+        return live.getFile();
+    }
 
    #if JUCE_LINUX
     // On disk, in the user's cache folder. The temporary folder on Linux is
@@ -63,22 +73,30 @@ juce::File privateCopyOf (const juce::File& bundle)
     return copy;
 }
 
-/** The files in a bundle that are the plugin's code. */
+} // namespace
+
 juce::Array<juce::File> binariesOf (const juce::File& bundle)
 {
    #if JUCE_LINUX
-    // A Linux VST3 keeps its code in a folder named after the kind of machine
-    // it runs on: Contents/x86_64-linux/Probe.so
-    juce::Array<juce::File> binaries;
+    // Match Steinberg's Linux loader, including the current machine name.
+    // A README or an ARM library cannot make an x86 build usable.
+    struct utsname machine {};
+    if (::uname (&machine) != 0)
+        return {};
 
-    for (const auto& folder : bundle.getChildFile ("Contents").findChildFiles (juce::File::findDirectories, false, "*-linux"))
-        binaries.addArray (folder.findChildFiles (juce::File::findFiles, false));
+    const auto binary = bundle.getChildFile ("Contents").getChildFile (juce::String (machine.machine) + "-linux")
+                              .getChildFile (bundle.getFileNameWithoutExtension() + ".so");
+    if (binary.existsAsFile())
+        return { binary };
 
-    return binaries;
+    return {};
    #else
     return bundle.getChildFile ("Contents/MacOS").findChildFiles (juce::File::findFiles, false);
    #endif
 }
+
+namespace
+{
 
 /** When a file was last written, in milliseconds. */
 juce::int64 lastWritten (const juce::File& file)

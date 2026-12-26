@@ -1,111 +1,75 @@
 # dawbox
 
-A small host for testing plugins, built for agents first. It plays a
-*scenario* (a tempo, a loop, tracks of audio and MIDI notes with plugins on
-them, automation) through plugins, effects and instruments alike, loaded
-straight from their build folders.
+Dawbox is a small VST3 host for listening to a plugin while you build it and
+testing the same setup from a script. A **scenario** is a JSON file with a
+tempo, tracks of audio or notes, plugins, routing and automation. The window
+and the command line use the same engine.
 
-It is not a DAW and does not want to be one. It exists so that plugins in
-development can be played in a real musical setting without going anywhere near
-the system plugin folders or the DAW that music is made in.
+Load an exact build straight from disk. You can put two versions with the same
+plugin ID on different tracks. Dawbox never scans your DAW's plugin folders
+or installs into them. It uses VST3 on both platforms because an Audio Unit
+can resolve to a different, system-registered copy.
 
-- **Plugins are loaded from the exact file a scenario names.** Nothing is
-  scanned. Two builds of one plugin, same name and same ID, can sit on two
-  tracks of one scenario.
-- **VST3 only.** An Audio Unit can't be loaded from a chosen file: macOS hands
-  back whichever copy is installed system-wide. Logic can't see VST3 at all, so
-  nothing dawbox touches ever shows up there.
-- **Plugins get a real transport**: position, tempo, time signature, playing or
-  stopped, and a loop that jumps back the way a DAW's cycle does.
-- **The same scenario always renders the same audio**, as long as its plugins do.
+## Get started
 
-It comes in two parts that run the same engine:
+With the [source build](#setting-up-on-a-new-machine), replace `dawbox` below
+with `build/release/dawbox`.
 
-- **`dawbox`, the command line tool**, renders a scenario to a file and reports
-  on it. This is what agents use.
-- **dawbox, the window**, plays a scenario live, with a transport, a fader and
-  pan for each track, and each plugin's own editor. This is for listening.
+```sh
+dawbox gui
+dawbox gui session.json
+```
 
-dawbox is made on a Mac and also runs on Linux. Linux is for the command line
-tool and the tests. The window is built there too and passes its self-test,
-but nobody has listened through it there, and the commands marked *Mac only*
-below don't apply.
+Choose **Add audio**, select a loop, then use **+ Plugin** on the track to pick
+a VST3. For an instrument, **Add instrument** creates a track with a held C3.
+Space starts and stops playback. Click the scenario name to save.
 
 ## Commands
 
-Run these from the repo root.
-
-| Command | What it does |
+| Command | Result |
 | --- | --- |
-| `cmake --preset release` | Sets up the build. Once, and again after adding files. |
-| `cmake --build --preset release` | Builds the tool, the window, the probe plugin and the tests. |
-| `cmake --build --preset release --target install-app` | *Mac only.* Puts the window in `/Applications` as dawbox, replacing the copy there. A dawbox that is open carries on as it was until it is quit and reopened. |
-| `ctest --preset release` | Runs the tests. Takes a couple of seconds. |
-| `build/release/dawbox render <scenario.json> <out.wav>` | Plays a scenario and writes what comes out of the master. |
-| `build/release/dawbox params <plugin.vst3>` | Lists a plugin's parameters, and says what it takes: how many channels (`inputs`), a sidechain (`sidechainInput`), MIDI (`takesMidi`), and whether it is an `instrument`. |
-| `build/release/dawbox plugins` | Lists what is in dawbox's own plugin folder, and where the folder is. |
-| `build/release/dawbox install <plugin.vst3> [--as <label>]` | Copies a build into that folder, for the window to offer. |
-| `open -a /Applications/dawbox.app [scenario.json]` | *Mac only.* Opens the window, on that scenario if one is given. A dawbox that is already open switches to it. |
+| `dawbox params build/Filter.vst3` | Show parameter IDs, ranges, choices, channels and MIDI support. |
+| `dawbox validate session.json` | Load the exact files and plugins, check routing and plan the render. |
+| `dawbox render session.json out.wav` | Stream the stereo master to a 32-bit float WAV and report levels and timing. |
+| `dawbox test session.json --min-peak-db -80 --max-peak-db 0` | Check for signal, invalid samples and excess level without writing audio. |
+| `dawbox test session.json --reference out.wav` | Compare every sample. Add `--tolerance-db -100` to allow a small difference. |
+| `dawbox plugins` | List private builds and their exact paths without loading them. |
+| `dawbox plugins --check` | Try each private build in a separate process. |
+| `dawbox install build/Filter.vst3 --as candidate` | Keep a named copy in the private library. |
+| `dawbox remove Filter --as candidate` | Remove only that managed copy. |
 
-`dev` in place of `release` gives a debug build with JUCE's assertions on: the
-one to use while changing dawbox itself.
-
-The app as built is at `build/<preset>/app.noindex/dawbox.app`. The folder's
-name keeps Spotlight from listing the build copies beside the installed one.
-On Linux the same folder holds a plain program, `dawbox`, and no app.
-
-The tool's commands print a JSON report on standard output. Anything wrong is
-explained on standard error, naming the setting or file at fault, and the exit
-code is 1.
+Use `-` as the scenario path to read stdin. Put `--json` before the command
+for a single compact report on stdout, including for errors. Exit codes are
+**0** for success, **1** for a bad request or load failure, and **2** for a
+completed check that found a problem. See the [automation guide](docs/automation.md)
+for examples, thresholds and interpreting a regression. Only load trusted
+plugins and scenarios. A plugin runs native code.
 
 ## The window
 
-This section is about the Mac, the only place the window has been used.
+- **Navigate** with Space to play or stop, Home to rewind and L to toggle
+  looping. Click the ruler to seek, drag across it to set a loop, or click an
+  audio clip to loop it. The first audio file sets the initial loop length.
+  Set the tempo to match the file. An instrument starts with eight bars.
+- **Compare** tracks with M to mute and S to solo, and click a plugin's power
+  button to bypass it. The dry signal stays time-aligned. Sidechains still
+  hear a muted track. Click a plugin name to open its editor.
+- **Adjust** gain or pan on a track. Double-click a fader to reset it or a
+  track name to rename it. Click a meter's held peak to clear it. Click a
+  plugin's sidechain control to pick a source.
+- **Write notes** by clicking a note clip. A MIDI-capable track without
+  clips offers **Add notes**. See [Writing notes](#writing-notes).
+- **Save and reopen** from the scenario menu. Each plugin's state goes beside
+  the JSON as `<name>-<track>-<slot>.state`. A new loop saves with one pass
+  ready to render. Explicit render lengths are preserved.
+- **Reload** a file an agent edited. Dawbox asks before abandoning unsaved
+  changes. When a plugin is rebuilt, the window picks up the new build and
+  restores the editor and settings.
+- **Press P** to search the private library and **?** to see shortcuts. Use
+  Command on macOS and Ctrl on Linux for file and editing shortcuts.
 
-Open dawbox from Applications, the Dock or Spotlight, add a loop with
-**+ Add audio** or an instrument with **+ Add instrument**, and press Space.
-
-- **Transport**: play and stop (Space, also from a plugin's window), back to
-  the start, the loop on or off and where it runs, the tempo. Click the ruler
-  to move the playhead.
-- **Each track**: a gain fader, a pan, a level meter, its clips on the
-  timeline, and its plugins. Double-click a fader to put it back to the
-  middle, or a name to change it.
-- **Plugins**: a track's **+** lists what is in dawbox's plugin folder, or
-  takes any `.vst3` file. Click a plugin's name to open its own window.
-- **Instruments**: **+ Add instrument** lists those in dawbox's plugin folder,
-  or takes any `.vst3` file. The new track has a clip with one note in it, C3,
-  held for the length of the loop. A track that has a plugin which takes notes
-  but no clips offers **+ Add notes**, which adds the same clip.
-- **Notes**: click a clip of notes to open it under the tracks, and write in
-  it. See [Writing notes](#writing-notes).
-- **Sidechains**: a plugin that has a sidechain input shows **sc:** and the
-  track that feeds it. Click it to choose another track, or nothing.
-- **Open, Save, Save As**: a session is a scenario file, the same kind the
-  command line tool renders. Saving writes each plugin's state into a file
-  beside it (`<name>-<track>-<slot>.state`) and brings any `params` the
-  scenario sets up to where they now stand.
-- **Reload** reads the open file again as it is on disk, for when something
-  else (an agent, say) has edited it.
-- **A scenario can be handed to it from outside**:
-  `open -a /Applications/dawbox.app <scenario.json>` opens it in the window,
-  whether dawbox is running or not. Like Open, it asks first if that would
-  lose unsaved changes.
-
-The first audio added to an empty session sets the loop to its own length.
-Clips are not stretched, so set the tempo to the loop's. An instrument added to
-an empty session sets the loop to 8 bars.
-
-**A rebuilt plugin is picked up by itself.** When the file of a plugin in the
-session changes on disk, dawbox loads the new build within a second or two,
-keeps the plugin's state, and puts its window back where it was.
-
-It plays through the Mac's current output, at whatever rate that is already
-running at, alongside everything else. It takes nothing over.
-
-What the window does not do yet: move or trim clips, or draw automation and
-controllers. Those are done by editing the scenario file, then pressing Reload.
-It plays the notes a scenario holds, not a MIDI keyboard.
+Use the JSON to place and trim clips or draw automation and MIDI controllers.
+The window plays the notes in the scenario. It does not record a keyboard.
 
 ### Writing notes
 
@@ -134,22 +98,13 @@ loop longer. A clip left with no notes at all is not saved.
 
 ## dawbox's plugin folder
 
-`~/Library/Application Support/dawbox/Plugins` is the only place dawbox looks
-for plugins by itself, and nowhere a DAW looks. It can be as messy as
-development needs. On Linux it is `~/.config/dawbox/Plugins`.
+Press **P** or open **Plugins** to find builds by name or label, see which
+ones are in use and add or remove a private copy. The [library guide](docs/plugins.md)
+covers side-by-side builds, health checks and safe replacement.
 
-```
-Plugins/REM.vst3                   the everyday build
-Plugins/softer-reverb/REM.vst3     another build, labelled "softer-reverb"
-```
-
-`dawbox install <plugin.vst3>` copies a build in, replacing the everyday one.
-With `--as <label>` it goes in a subfolder of that name instead, beside the
-others, so several versions of one plugin can be loaded at once. From the
-audio-plugins repo, `pnpm dawbox <plugin> [label]` builds and installs in one go.
-
-To remove a build, delete it from the folder. The environment variable
-`DAWBOX_PLUGINS` moves the folder, which the tests use.
+In a source build the folder is `~/Library/Application Support/dawbox/Plugins`
+on macOS and `~/.config/dawbox/Plugins` on Linux. Set `DAWBOX_PLUGINS` to
+choose another private folder. Check the exact location with `dawbox plugins`.
 
 ### The copies plugins are loaded from
 
@@ -157,7 +112,7 @@ To remove a build, delete it from the folder. The environment variable
 window loads it from a copy, a new one for every build, which is how it can
 switch to a rebuilt plugin without being restarted. The tests do the same.
 
-The copies are kept in dawbox's temporary folder on the Mac. On Linux they are
+Source builds keep copies in dawbox's temporary folder on the Mac. On Linux they are
 in `~/.cache/dawbox/loaded` (or `$XDG_CACHE_HOME/dawbox/loaded`, if that is
 set), which is on disk: `/tmp` there is often kept in memory, and is small.
 The environment variable `DAWBOX_LOADED` moves the folder, which the tests
@@ -218,6 +173,8 @@ know is an error, not something it quietly ignores.
 | `name` | Track 1, Track 2... | Used in reports. |
 | `gain` | 0 | Decibels. |
 | `pan` | 0 | -1 is left, 1 is right. A balance control: in the centre both sides are untouched. |
+| `mute` | false | Silence this track in the mix, keeping its sidechain sends active. |
+| `solo` | false | If any track is soloed, mix only soloed tracks. Mute takes precedence. |
 | `clips` | none | Audio, notes, or some of each. |
 | `controllers` | none | MIDI controllers for the plugin that plays the track's notes. |
 | `plugins` | none | In the order the sound passes through them. |
@@ -327,6 +284,7 @@ points for each. The beats are the song's, not a clip's.
 | `state` | A file holding what the plugin itself writes when a host asks it to save (for a JUCE plugin, the bytes `getStateInformation` produces). This is how to load something that isn't a parameter, like a REM patch. The window writes these when it saves. |
 | `params` | Parameter settings, applied once, after the state. |
 | `automation` | Parameters drawn over time: a list of `[beat, value]` points for each. |
+| `bypass` | Set to `true` to pass the dry stereo signal through with the plugin's latency. The plugin is still loaded and checked. |
 | `sidechain` | The name of the track that feeds the plugin's sidechain input: `"sidechain": "Kick"`. Without it nothing is connected there. |
 
 **Naming a parameter**: use the ID it has in the plugin's source code (`"mix"`),
@@ -463,7 +421,7 @@ build/, out/      generated; not committed
 
 ## Setting up on a new machine
 
-On a Mac it needs Xcode, plus:
+Source builds need Python 3 for tests. On a Mac, install Xcode plus the following tools.
 
 ```bash
 brew install cmake ninja
@@ -483,8 +441,18 @@ Then, on either:
 
 ```bash
 git submodule update --init --depth 1
+cmake --preset release
+cmake --build --preset release --parallel 3
+ctest --preset release
+build/release/dawbox gui
 ```
 
-JUCE is dual-licensed: AGPLv3, or the commercial
+Use `dev` instead of `release` for debug assertions. Configure with
+`-DDAWBOX_TEST_WINDOW=ON` to include native editor, Space, hot reload and
+note tests. Run `xvfb-run -a ctest --preset dev` on a headless Linux machine.
+The optional Mac target `cmake --build --preset release --target install-app`
+puts a separate copy in `/Applications`.
+
+JUCE is dual-licensed under AGPLv3, or the commercial
 [JUCE 9 licence](https://juce.com/legal/juce-9-licence/). dawbox is a private
 tool and is not distributed.

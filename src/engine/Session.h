@@ -24,6 +24,7 @@ struct PluginReport
     juce::String path;
     int latencySamples = 0;
 
+    bool bypass = false;
     bool hasSidechainInput = false;  // whether a track could feed it at all
     juce::String sidechain;          // the track that does; empty for none
     bool takesMidi = false;          // whether notes could go to it at all
@@ -44,12 +45,14 @@ public:
     using Audio = std::shared_ptr<const juce::AudioBuffer<float>>;
 
     Audio get (const juce::File& file, double sampleRate, juce::StringArray& warnings);
+    void releaseUnused();
 
 private:
     struct Entry
     {
         Audio audio;
         juce::Time modified;
+        juce::StringArray warnings;
     };
 
     std::map<juce::String, Entry> entries;
@@ -104,8 +107,13 @@ public:
     void moveTo (Position position);
     Position getPosition() const;
 
-    /** Track -1 is the master, which has no pan. */
-    void setGain (int track, double gainDb, double pan);
+    /** Sidechains take their signal before mute, solo, pan and gain. */
+    void setMix (const Scenario& scenario);
+    void setBypass (int track, int slot, bool bypass);
+
+    /** The actual audio in the session, even if its source file has since
+        moved or changed. Index counts only audio clips on this track. */
+    AudioCache::Audio getAudio (int track, size_t index) const;
 
     /** Holds down a key on the plugin that plays the track's notes, playing or
         stopped, until this is called again: with another key, or with velocity

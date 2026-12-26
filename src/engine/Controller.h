@@ -58,6 +58,7 @@ public:
         for ever. Meant to be asked about once a second. */
     bool havePluginsChangedOnDisk();
 
+    bool usesPlugin (const juce::File& bundle) const;
     bool hasUnsavedChanges() const { return dirty; }
     juce::File getFile() const { return file; }
 
@@ -90,7 +91,10 @@ private:
     static constexpr int maxBlockSize = 8192;
 
     SessionOptions options;
-    mutable AudioCache cache;  // filled on demand, also when only describing the session
+    AudioCache cache;
+    mutable std::map<std::weak_ptr<const juce::AudioBuffer<float>>, juce::String, std::owner_less<>> waveforms;
+    mutable std::optional<juce::Array<juce::var>> inventory;
+    mutable juce::String inventoryError;
 
     Scenario document;
     juce::File file;

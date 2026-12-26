@@ -7,35 +7,42 @@
 namespace dawbox
 {
 
-/** dawbox's own plugin folder: the only place it ever looks for plugins by
-    itself, and nowhere a DAW looks. It can hold several builds of one plugin
-    side by side, each in a subfolder whose name is that build's label:
+/** The only place dawbox looks for plugins on its own. DAWBOX_PLUGINS
+    overrides the default. A label keeps a second build beside the first:
 
-        Plugins/REM.vst3                 the unlabelled, everyday build
-        Plugins/softer-reverb/REM.vst3   another build, labelled "softer-reverb"
-
-    It is ~/Library/Application Support/dawbox/Plugins (on Linux,
-    ~/.config/dawbox/Plugins), unless the environment variable DAWBOX_PLUGINS
-    names another folder. */
+        Plugins/REM.vst3
+        Plugins/softer-reverb/REM.vst3 */
 juce::File pluginFolder();
+
+/** Use this before scanning or changing the library. Invalid overrides must
+    never turn a system plugin folder into dawbox's private folder. */
+juce::File checkedPluginFolder();
 
 struct InstalledPlugin
 {
     juce::String name;
-    juce::String label;  // empty for the unlabelled build
+    juce::String label;
     juce::File path;
-
-    /** Whether it is an instrument, as the VST3 says of itself in its
-        moduleinfo.json: nothing is loaded to find out. True for one that
-        doesn't say. */
-    bool mayBeInstrument = true;
+    bool mayBeInstrument = true;  // include unknown builds in the instrument menu
+    juce::String kind = "unknown";
+    juce::String version;
+    juce::String build;
+    bool managed = false;  // dawbox installed this copy and may remove it
 };
 
-/** Everything in the plugin folder, by name and then label. */
+/** Reads a bundle's metadata without running its code. */
+InstalledPlugin inspectInstalledPlugin (const juce::File& bundle, const juce::String& label);
+juce::var describeInstalledPlugin (const InstalledPlugin&);
+
+/** Builds in the private folder, by name and then label. */
 std::vector<InstalledPlugin> listInstalledPlugins();
 
-/** Copies a .vst3 into the plugin folder, replacing the build already there
-    under the same label, and returns where it went. Throws Failure. */
-juce::File installPlugin (const juce::File& bundle, const juce::String& label);
+/** Checks a copy of a .vst3, then swaps it into place. The CLI supplies its
+    out-of-process check so even a plugin crash leaves no staged files. */
+using CheckBuild = void (*) (const juce::File&);
+juce::File installPlugin (const juce::File& bundle, const juce::String& label, CheckBuild check = nullptr);
+
+/** Removes exactly one installed copy by name and label. Never takes a path. */
+juce::File removePlugin (const juce::String& name, const juce::String& label);
 
 } // namespace dawbox

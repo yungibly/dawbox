@@ -47,6 +47,7 @@ struct PluginSlot
     juce::MemoryBlock stateData;                              // the same, held in memory: used instead of the file when present
     std::vector<std::pair<juce::String, ParamValue>> params;  // set once, before playback starts
     std::vector<AutomationLane> automation;
+    bool bypass = false;
     juce::String sidechain;                                   // the name of the track that feeds its sidechain input; empty for none
 };
 
@@ -116,6 +117,8 @@ struct Track
     juce::String name;
     double gainDb = 0.0;
     double pan = 0.0;  // -1 left .. 1 right
+    bool mute = false;
+    bool solo = false;
     std::vector<Clip> clips;
     std::vector<ControllerLane> controllers;
     std::vector<PluginSlot> plugins;

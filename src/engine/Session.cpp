@@ -876,6 +876,12 @@ public:
         instance->prepareToPlay (options.sampleRate, options.blockSize);
 
         report.latencySamples = instance->getLatencySamples();
+        realtime = options.realtime;
+        setBypass (slot.bypass);
+        wasBypassed = slot.bypass;
+
+        if (realtime || slot.bypass)
+            dry.setLength (report.latencySamples);
 
         // An instrument whose only input is a sidechain has nothing for the
         // track's own sound to go into.
@@ -921,6 +927,12 @@ public:
     // plugin's own input, and either may be the later one: plugins before this
     // one hold its input back, plugins on the feeding track hold the feed
     // back. Whichever is early waits for the other.
+
+    void setBypass (bool on)
+    {
+        report.bypass = on;
+        bypass.store (on);
+    }
 
     /** The sound that feeds the sidechain: the feeding track's, after its
         plugins. It is read each time this plugin plays. */
@@ -969,7 +981,17 @@ public:
     void process (juce::AudioBuffer<float>& stereo, int numSamples)
     {
         inputDelay.process (stereo, numSamples);
-        scratch.clear();
+        const auto bypassed = bypass.load();
+
+        // Offline skip the plugin but keep its delay, so the dry reference
+        // still lines up exactly with the processed mix.
+        if (bypassed && ! realtime)
+        {
+            dry.process (stereo, numSamples);
+            return;
+        }
+
+        scratch.clear (0, numSamples);
 
         if (numInputs == 1)
         {
@@ -1003,14 +1025,33 @@ public:
 
         instance->processBlock (block, midi);
 
-        if (numOutputs == 0)
-        {
-            stereo.clear (0, numSamples);
-            return;
-        }
+        // Live, keep tails, held notes and the editor alive. Fade only on
+        // transitions, leaving steady-state samples bit-for-bit intact.
+        if (realtime)
+            dry.process (stereo, numSamples);
 
-        stereo.copyFrom (0, 0, block, 0, 0, numSamples);
-        stereo.copyFrom (1, 0, block, numOutputs >= 2 ? 1 : 0, 0, numSamples);
+        if (bypassed != wasBypassed)
+        {
+            const auto from = wasBypassed ? 1.0f : 0.0f;
+            const auto to = bypassed ? 1.0f : 0.0f;
+            stereo.applyGainRamp (0, numSamples, from, to);
+
+            if (numOutputs > 0)
+                for (int ch = 0; ch < 2; ++ch)
+                    stereo.addFromWithRamp (ch, 0, block.getReadPointer (numOutputs > 1 ? ch : 0), numSamples, to, from);
+
+            wasBypassed = bypassed;
+        }
+        else if (! bypassed)
+        {
+            if (numOutputs == 0)
+                stereo.clear (0, numSamples);
+            else
+            {
+                stereo.copyFrom (0, 0, block, 0, 0, numSamples);
+                stereo.copyFrom (1, 0, block, numOutputs >= 2 ? 1 : 0, 0, numSamples);
+            }
+        }
     }
 
 private:
@@ -1028,6 +1069,10 @@ private:
     const juce::AudioBuffer<float>* feed = nullptr;
     int sidechainChannels = 0;
     std::array<int, 2> sidechainAt {};
+    Delay dry;
+    std::atomic<bool> bypass { false };
+    bool wasBypassed = false;
+    bool realtime = false;
     Delay feedDelay;
     Delay inputDelay;
     int inputDelaySamples = 0;
@@ -1047,6 +1092,10 @@ PluginChain loadChain (const Track& track, const juce::String& setting, bool has
         chain.push_back (std::make_unique<HostedPlugin> (track.plugins[slot], track.name,
                                                          setting + ".plugins[" + juce::String (static_cast<int> (slot)) + "]",
                                                          options, playHead, startBeat, warnings));
+
+        // A bypassed slot passes on whatever audio was already there.
+        if (track.plugins[slot].bypass)
+            continue;
 
         if (hasSound && ! chain.back()->takesAudio())
             warnings.add (chain.back()->getReport().name + " on " + track.name
@@ -1119,6 +1168,7 @@ struct TrackPlayer
     // the whole block, because this is what the track sends to a sidechain.
     juce::AudioBuffer<float> sound;
     int latency = 0;  // how late its plugins make it
+    bool needsAlignment = false;
 };
 
 /** Connects the sidechains of a chain to the tracks that feed them, and makes
@@ -1160,15 +1210,28 @@ AudioCache::Audio AudioCache::get (const juce::File& file, double sampleRate, ju
     const auto key = file.getFullPathName() + " @ " + juce::String (sampleRate);
     const auto modified = file.getLastModificationTime();
 
-    if (const auto found = entries.find (key); found != entries.end() && found->second.modified == modified)
-        return found->second.audio;
+    auto found = entries.find (key);
 
-    auto audio = std::make_shared<const juce::AudioBuffer<float>> (readAudioForSession (file, sampleRate, warnings));
-    entries[key] = { audio, modified };
-    return audio;
+    if (found == entries.end() || found->second.modified != modified)
+    {
+        juce::StringArray messages;
+        auto audio = std::make_shared<const juce::AudioBuffer<float>> (readAudioForSession (file, sampleRate, messages));
+        found = entries.insert_or_assign (key, Entry { std::move (audio), modified, std::move (messages) }).first;
+    }
+
+    // Report conversions once per session, even when reusing decoded audio.
+    for (const auto& message : found->second.warnings)
+        warnings.addIfNotAlreadyThere (message);
+
+    return found->second.audio;
 }
 
 //==============================================================================
+void AudioCache::releaseUnused()
+{
+    std::erase_if (entries, [] (const auto& item) { return item.second.audio.use_count() == 1; });
+}
+
 struct Session::Impl
 {
     Impl (const Scenario& scenario, const SessionOptions& optionsIn)
@@ -1182,6 +1245,28 @@ struct Session::Impl
             throw Failure ("There is no track " + juce::String (track + 1));
 
         return *tracks[static_cast<size_t> (track)];
+    }
+
+    void updateMix (const Scenario& scenario, bool reset)
+    {
+        const auto solo = std::any_of (scenario.tracks.begin(), scenario.tracks.end(), [] (const auto& t) { return t.solo; });
+        const auto update = [reset] (Fader& fader, const Track& track, bool silent)
+        {
+            const auto [left, right] = silent ? std::pair { 0.0f, 0.0f } : levelsFor (track.gainDb, track.pan);
+
+            if (reset)
+                fader.reset (left, right);
+            else
+                fader.set (left, right);
+        };
+
+        for (size_t i = 0; i < tracks.size(); ++i)
+        {
+            const auto& track = scenario.tracks[i];
+            update (tracks[i]->fader, track, track.mute || (solo && ! track.solo));
+        }
+
+        update (masterFader, scenario.master, false);
     }
 
     Fader& faderFor (int track) { return track == -1 ? masterFader : playerFor (track).fader; }
@@ -1283,16 +1368,12 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
         player->plugins = loadChain (track, setting, hasAudio, options, s.transport, startBeat, warnings);
         connectMidi (player->plugins, player->midi, track, setting);
 
-        const auto [left, right] = levelsFor (track.gainDb, track.pan);
-        player->fader.reset (left, right);
-
         s.tracks.push_back (std::move (player));
     }
 
     s.master = loadChain (scenario.master, "master", true, options, s.transport, startBeat, warnings);
 
-    const auto masterLevel = levelsFor (scenario.master.gainDb, 0.0).first;
-    s.masterFader.reset (masterLevel, masterLevel);
+    s.updateMix (scenario, true);
 
     // A plugin that reports latency hands its sound back that many samples
     // late. Work out how late each track is, in the order they play, so a
@@ -1307,7 +1388,10 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
         slowestTrack = juce::jmax (slowestTrack, track->latency);
 
     for (auto& track : s.tracks)
+    {
+        track->needsAlignment = track->latency < slowestTrack;
         track->alignment.setLength (slowestTrack - track->latency);
+    }
 
     // By the master every track is as late as the slowest, which is at least
     // as late as any track that feeds a sidechain there.
@@ -1369,6 +1453,12 @@ int Session::process (juce::AudioBuffer<float>& output, int startSample, int num
     // faded is a copy.
     for (auto& track : s.tracks)
     {
+        if (! track->needsAlignment)
+        {
+            track->fader.addTo (s.mix, track->sound, numSamples);
+            continue;
+        }
+
         for (int channel = 0; channel < 2; ++channel)
             s.trackBuffer.copyFrom (channel, 0, track->sound, channel, 0, numSamples);
 
@@ -1406,10 +1496,20 @@ void Session::moveTo (Position position)
 
 Session::Position Session::getPosition() const { return impl->positionForOthers.load(); }
 
-void Session::setGain (int track, double gainDb, double pan)
+void Session::setMix (const Scenario& scenario)
 {
-    const auto [left, right] = levelsFor (gainDb, track == -1 ? 0.0 : pan);
-    impl->faderFor (track).set (left, right);
+    impl->updateMix (scenario, false);
+}
+
+void Session::setBypass (int track, int slot, bool bypass)
+{
+    auto& chain = track == -1 ? impl->master : impl->playerFor (track).plugins;
+    chain.at (static_cast<size_t> (slot))->setBypass (bypass);
+}
+
+AudioCache::Audio Session::getAudio (int track, size_t index) const
+{
+    return impl->playerFor (track).clips.at (index).audio;
 }
 
 void Session::holdKey (int track, int number, int velocity)

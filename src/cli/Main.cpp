@@ -1,30 +1,20 @@
-// dawbox: a small host for testing plugins, driven from the command line.
-//
-//   dawbox render <scenario.json> <out.wav>
-//       Plays a scenario (tempo, loop, tracks of audio and notes with plugins
-//       on them) and writes what comes out of the master.
-//   dawbox params <plugin.vst3>
-//       Lists a plugin's parameters, with the IDs scenarios refer to them by.
-//
-//   dawbox plugins
-//       Lists what is in dawbox's own plugin folder, and where that folder is.
-//   dawbox install <plugin.vst3> [--as <label>]
-//       Copies a build into that folder, for the window to offer. A label
-//       keeps it beside other builds of the same plugin instead of replacing
-//       the unlabelled one.
-//
-// Each prints a JSON report on standard output. Anything wrong is explained on
-// standard error and the exit code is 1.
+// dawbox: headless plugin tests and the launcher for the listening window.
+
+#include "Checks.h"
+#include "Gui.h"
+#include "Library.h"
 
 #include <engine/AudioFile.h>
-#include <engine/Engine.h>
-#include <engine/PluginFolder.h>
 #include <engine/PluginLoader.h>
 
 #include <juce_events/juce_events.h>
 
-#include <cmath>
+#include <cstdio>
+#include <fcntl.h>
+#include <filesystem>
 #include <iostream>
+#include <iterator>
+#include <unistd.h>
 
 namespace
 {
@@ -33,78 +23,27 @@ using dawbox::Failure;
 
 juce::File resolve (const juce::String& path)
 {
+    if (path.isEmpty())
+        throw Failure ("Expected a file path");
+
     return juce::File::getCurrentWorkingDirectory().getChildFile (path);
 }
 
-/** Decibels to two decimal places, with silence at -200 so the report never
-    has to hold an infinity (JSON can't). */
-double toDb (double amplitude)
+dawbox::Scenario loadScenario (const juce::String& path)
 {
-    const auto db = amplitude > 1.0e-10 ? 20.0 * std::log10 (amplitude) : -200.0;
-    return std::round (db * 100.0) / 100.0;
-}
+    if (path != "-")
+        return dawbox::Scenario::load (resolve (path));
 
-void print (const juce::var& report)
-{
-    std::cout << juce::JSON::toString (report, juce::JSON::FormatOptions{}.withMaxDecimalPlaces (6)) << "\n";
-}
+    const std::string text (std::istreambuf_iterator<char> (std::cin), {});
+    if (text.find ('\0') != std::string::npos)
+        throw Failure ("The scenario isn't valid JSON: unexpected NUL in stdin");
 
-juce::var settingsToVar (const std::vector<std::pair<juce::String, juce::String>>& settings)
-{
-    auto* object = new juce::DynamicObject();
-
-    for (const auto& [name, value] : settings)
-        object->setProperty (name, value);
-
-    return object;
+    return dawbox::Scenario::parse (juce::String::fromUTF8 (text.c_str()), juce::File::getCurrentWorkingDirectory());
 }
 
 //==============================================================================
-int render (const juce::StringArray& args)
+juce::var renderReport (const dawbox::RenderInfo& result)
 {
-    if (args.size() != 2)
-        throw Failure ("Usage: dawbox render <scenario.json> <out.wav>");
-
-    const auto scenario = dawbox::Scenario::load (resolve (args[0]));
-    const auto output = resolve (args[1]);
-    const auto result = dawbox::render (scenario);
-
-    dawbox::writeWav (output, result.audio, result.sampleRate);
-
-    const auto numSamples = result.audio.getNumSamples();
-    juce::Array<juce::var> channels;
-
-    for (int channel = 0; channel < result.audio.getNumChannels(); ++channel)
-    {
-        const auto* samples = result.audio.getReadPointer (channel);
-        double peak = 0.0, sumOfSquares = 0.0;
-        int overFullScale = 0, nanOrInf = 0;
-
-        for (int n = 0; n < numSamples; ++n)
-        {
-            const auto sample = static_cast<double> (samples[n]);
-
-            if (! std::isfinite (sample))
-            {
-                ++nanOrInf;
-                continue;
-            }
-
-            peak = std::max (peak, std::abs (sample));
-            sumOfSquares += sample * sample;
-
-            if (std::abs (sample) > 1.0)
-                ++overFullScale;
-        }
-
-        auto* stats = new juce::DynamicObject();
-        stats->setProperty ("peakDb", toDb (peak));
-        stats->setProperty ("rmsDb", toDb (std::sqrt (sumOfSquares / std::max (1, numSamples))));
-        stats->setProperty ("overFullScale", overFullScale);
-        stats->setProperty ("nanOrInf", nanOrInf);
-        channels.add (stats);
-    }
-
     juce::Array<juce::var> plugins;
 
     for (const auto& plugin : result.plugins)
@@ -122,34 +61,145 @@ int render (const juce::StringArray& args)
         if (plugin.playsMidi)
             entry->setProperty ("playsMidi", true);
 
-        entry->setProperty ("params", settingsToVar (plugin.params));
+        if (plugin.bypass)
+            entry->setProperty ("bypass", true);
+
+        auto* settings = new juce::DynamicObject();
+        for (const auto& [name, value] : plugin.params)
+            settings->setProperty (name, value);
+
+        entry->setProperty ("params", settings);
         plugins.add (entry);
     }
 
-    juce::Array<juce::var> warnings;
-
-    for (const auto& warning : result.warnings)
-        warnings.add (warning);
-
     auto* report = new juce::DynamicObject();
-    report->setProperty ("output", output.getFullPathName());
     report->setProperty ("sampleRate", result.sampleRate);
-    report->setProperty ("seconds", numSamples / result.sampleRate);
-    report->setProperty ("samples", numSamples);
+    report->setProperty ("seconds", result.samples() / result.sampleRate);
+    report->setProperty ("samples", result.samples());
     report->setProperty ("playedSamples", result.playedSamples);
     report->setProperty ("tailSamples", result.tailSamples);
     report->setProperty ("blockSize", result.blockSize);
     report->setProperty ("latencySamples", result.latencySamples);
-    report->setProperty ("channels", channels);
     report->setProperty ("plugins", plugins);
-    report->setProperty ("warnings", warnings);
+    report->setProperty ("warnings", result.warnings);
+    return report;
+}
 
-    print (report);
-    return 0;
+void checkOutput (const juce::File& output, const juce::String& path, const dawbox::Scenario& scenario)
+{
+    // Resolve the parent, even for a file that doesn't exist yet. A link to
+    // the build directory mustn't let a render change a signed VST3 bundle.
+    const auto physical = [] (const juce::File& file)
+    {
+        std::error_code error;
+        const auto resolved = std::filesystem::weakly_canonical (file.getFullPathName().toStdString(), error);
+        if (error)
+            throw Failure ("Can't resolve " + file.getFullPathName() + ": " + error.message());
+
+        return juce::File (resolved.string());
+    };
+
+    const auto parent = physical (output.getParentDirectory());
+    const auto existing = output.exists();
+    const auto protect = [&] (const juce::File& input)
+    {
+        if (input == juce::File())
+            return;
+
+        std::error_code error;
+        const auto same = existing && std::filesystem::equivalent (output.getFullPathName().toStdString(),
+                                                                   input.getFullPathName().toStdString(), error);
+        const auto source = input.isDirectory() ? physical (input) : input;
+        if (same || output == input || output.isAChildOf (input) || parent == source || parent.isAChildOf (source))
+            throw Failure ("The output would overwrite a scenario input: " + input.getFullPathName());
+    };
+
+    const auto checkTrack = [&] (const dawbox::Track& track)
+    {
+        for (const auto& clip : track.clips)
+            protect (clip.file);
+
+        for (const auto& slot : track.plugins)
+        {
+            protect (slot.path);
+            protect (slot.state);
+        }
+    };
+
+    if (path != "-")
+        protect (resolve (path));
+
+    for (const auto& track : scenario.tracks)
+        checkTrack (track);
+
+    checkTrack (scenario.master);
+}
+
+juce::var processScenario (const juce::String& command, const juce::StringArray& args)
+{
+    if (command == "validate" && args.size() != 1)
+        throw Failure ("Usage: dawbox validate <scenario.json|->");
+
+    if (command == "render" && args.size() != 2)
+        throw Failure ("Usage: dawbox render <scenario.json|-> <out.wav>");
+
+    dawbox::cli::Checks checks;
+
+    if (command == "test")
+    {
+        if (args.isEmpty())
+            throw Failure ("Usage: dawbox test <scenario.json|-> [options]. See dawbox --help");
+
+        checks.parse (args);
+    }
+
+    const auto scenario = loadScenario (args[0]);
+
+    if (command == "validate")
+        return renderReport (dawbox::renderTo (scenario, {}));
+
+    std::optional<dawbox::WavWriter> writer;
+    std::array<dawbox::cli::Channel, 2> channels;
+
+    const auto output = command == "render" ? resolve (args[1]) : juce::File();
+
+    if (output != juce::File())
+        checkOutput (output, args[0], scenario);
+
+    const auto info = dawbox::renderTo (scenario, [&] (const dawbox::RenderInfo& plan, int offset, const juce::AudioBuffer<float>& block)
+    {
+        if (offset == 0 && output != juce::File())
+            writer.emplace (output, plan.sampleRate, 2);
+
+        if (writer)
+            writer->write (block);
+
+        if (checks.reference)
+            checks.reference->compare (plan, offset, block);
+
+        for (size_t i = 0; i < channels.size(); ++i)
+            channels[i].measure (block.getReadPointer (static_cast<int> (i)), offset, block.getNumSamples(), plan.playedSamples);
+    });
+
+    auto report = renderReport (info);
+    auto& object = *report.getDynamicObject();
+    object.setProperty ("channels", juce::Array<juce::var> { channels[0].report (info), channels[1].report (info) });
+
+    if (writer)
+    {
+        writer->finish();
+        object.setProperty ("output", output.getFullPathName());
+    }
+    else
+    {
+        checks.evaluate (info, channels, object);
+    }
+
+    return report;
 }
 
 //==============================================================================
-int params (const juce::StringArray& args)
+juce::var params (const juce::StringArray& args)
 {
     if (args.size() != 1)
         throw Failure ("Usage: dawbox params <plugin.vst3>");
@@ -170,6 +220,27 @@ int params (const juce::StringArray& args)
         entry->setProperty ("shown", (parameter->getText (parameter->getValue(), 64) + " " + parameter->getLabel()).trim());
         entry->setProperty ("value", parameter->getValue());
         entry->setProperty ("default", parameter->getDefaultValue());
+        entry->setProperty ("label", parameter->getLabel());
+        entry->setProperty ("automatable", parameter->isAutomatable());
+        entry->setProperty ("atZero", parameter->getText (0.0f, 64));
+        entry->setProperty ("atOne", parameter->getText (1.0f, 64));
+
+        if (parameter->isDiscrete())
+        {
+            const auto steps = parameter->getNumSteps();
+            entry->setProperty ("steps", steps);
+
+            // Names for switches and menus, never a dump of every fine step.
+            if (steps > 1 && steps <= 64)
+            {
+                juce::StringArray choices;
+                for (int i = 0; i < steps; ++i)
+                    choices.add (parameter->getText (static_cast<float> (i) / static_cast<float> (steps - 1), 64));
+
+                entry->setProperty ("choices", choices);
+            }
+        }
+
         parameters.add (entry);
     }
 
@@ -184,108 +255,141 @@ int params (const juce::StringArray& args)
     report->setProperty ("takesMidi", plugin->acceptsMidi());
     report->setProperty ("params", parameters);
 
-    print (report);
-    return 0;
+    return report;
 }
 
 //==============================================================================
-juce::var describe (const dawbox::InstalledPlugin& plugin)
+constexpr auto usage = R"(dawbox [--json] <command>
+
+  gui [scenario.json]                    Open the listening window.
+  params <plugin.vst3>                   Show parameter IDs, choices and inputs.
+  validate <scenario.json|->             Load and check the session without playing.
+  render <scenario.json|-> <out.wav>     Write the stereo master as a float WAV.
+  test <scenario.json|-> [options]       Check the master without writing audio.
+  plugins [--check]                      List private builds, optionally loading each.
+  install <plugin.vst3> [--as <label>]   Copy a build into the private folder.
+  remove <name> [--as <label>]           Remove one private build.
+  --version                              Show the installed version.
+
+Test options
+  --min-peak-db <dBFS>    Require a signal at least this strong.
+  --max-peak-db <dBFS>    Cap the allowed sample peak. Use 0 for full scale.
+  --reference <file.wav>  Compare every sample against a stereo WAV.
+  --tolerance-db <dBFS>   Allow this much absolute error. Default is exact.
+  --fail-on-warning       Treat render warnings as failures.
+
+Use - to read a scenario from stdin, relative to the current directory.
+Reports are JSON. Put --json first for compact reports and structured errors.
+Exit 0 on success, 1 on error, 2 on failed checks.
+)";
+
+// Keep stdout clean for callers parsing one JSON object, even when a plugin
+// prints to stdout from a worker thread or during unload.
+std::unique_ptr<FILE, decltype (&std::fclose)> reserveOutput()
 {
-    auto* entry = new juce::DynamicObject();
-    entry->setProperty ("name", plugin.name);
-    entry->setProperty ("label", plugin.label);
-    entry->setProperty ("path", plugin.path.getFullPathName());
-    return entry;
-}
+    const auto fd = ::fcntl (STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    std::unique_ptr<FILE, decltype (&std::fclose)> stream (fd < 0 ? nullptr : ::fdopen (fd, "w"), std::fclose);
 
-int plugins (const juce::StringArray& args)
-{
-    if (! args.isEmpty())
-        throw Failure ("Usage: dawbox plugins");
+    if (! stream && fd >= 0)
+        ::close (fd);
 
-    juce::Array<juce::var> installed;
+    if (! stream || ::dup2 (STDERR_FILENO, STDOUT_FILENO) < 0)
+        throw Failure ("Can't reserve standard output for JSON reports");
 
-    for (const auto& plugin : dawbox::listInstalledPlugins())
-        installed.add (describe (plugin));
-
-    auto* report = new juce::DynamicObject();
-    report->setProperty ("folder", dawbox::pluginFolder().getFullPathName());
-    report->setProperty ("plugins", installed);
-
-    print (report);
-    return 0;
-}
-
-int install (const juce::StringArray& args)
-{
-    const auto usage = "Usage: dawbox install <plugin.vst3> [--as <label>]";
-
-    if (args.size() != 1 && ! (args.size() == 3 && args[1] == "--as"))
-        throw Failure (usage);
-
-    const auto source = resolve (args[0]);
-    const auto label = args.size() == 3 ? args[2] : juce::String();
-
-    // Load it once from where it is, so a build that can't be loaded is
-    // refused here and not discovered later in the window.
-    dawbox::loadPlugin (source, 48000.0, 512);
-
-    const auto destination = dawbox::installPlugin (source, label);
-    print (describe ({ destination.getFileNameWithoutExtension(), label, destination }));
-    return 0;
-}
-
-//==============================================================================
-void printUsage()
-{
-    std::cout << "dawbox: a small host for testing plugins\n\n"
-                 "  dawbox render <scenario.json> <out.wav>\n"
-                 "      Plays a scenario and writes what comes out of the master.\n"
-                 "  dawbox params <plugin.vst3>\n"
-                 "      Lists a plugin's parameters, with the IDs scenarios refer to them by.\n"
-                 "  dawbox plugins\n"
-                 "      Lists what is in dawbox's own plugin folder, and where that folder is.\n"
-                 "  dawbox install <plugin.vst3> [--as <label>]\n"
-                 "      Copies a build into that folder, for the window to offer.\n\n"
-                 "Each prints a JSON report. See README.md for how to write a scenario.\n";
+    return stream;
 }
 
 } // namespace
 
-//==============================================================================
 int main (int argc, char* argv[])
 {
-    // Hosted plugins expect JUCE's message thread to exist.
-    const juce::ScopedJuceInitialiser_GUI juceInitialiser;
-
     juce::StringArray args;
-
     for (int i = 1; i < argc; ++i)
         args.add (juce::String::fromUTF8 (argv[i]));
 
-    if (args.isEmpty() || args[0] == "--help" || args[0] == "help")
-    {
-        printUsage();
-        return args.isEmpty() ? 1 : 0;
-    }
+    const auto machine = args[0] == "--json";
+    if (machine)
+        args.remove (0);
 
     const auto command = args[0];
-    args.remove (0);
+    if (! args.isEmpty())
+        args.remove (0);
+
+    std::unique_ptr<FILE, decltype (&std::fclose)> output (nullptr, std::fclose);
+    const auto print = [&] (const juce::var& report)
+    {
+        const auto spacing = machine ? juce::JSON::Spacing::none : juce::JSON::Spacing::multiLine;
+        const auto json = juce::JSON::toString (report, juce::JSON::FormatOptions{}.withSpacing (spacing).withMaxDecimalPlaces (9));
+        std::fprintf (output ? output.get() : stdout, "%s\n", json.toRawUTF8());
+    };
 
     try
     {
-        if (command == "render")  return render (args);
-        if (command == "params")  return params (args);
-        if (command == "plugins") return plugins (args);
-        if (command == "install") return install (args);
+        if (machine)
+        {
+            output = reserveOutput();
 
-        std::cerr << "dawbox: there is no command called '" << command << "'\n\n";
-        printUsage();
-        return 1;
+            if (command.isEmpty())
+                throw Failure ("Expected a command. See dawbox --help");
+        }
+
+        if (command == "--help" || command == "help" || command == "--version" || command.isEmpty())
+        {
+            if (machine)
+            {
+                auto* report = new juce::DynamicObject();
+                report->setProperty ("version", DAWBOX_VERSION);
+                if (command != "--version")
+                    report->setProperty ("usage", usage);
+                print (report);
+            }
+            else
+            {
+                std::cout << "dawbox " DAWBOX_VERSION "\n";
+                if (command != "--version")
+                    std::cout << usage;
+            }
+
+            return command.isEmpty() ? 1 : 0;
+        }
+
+        if (command == "gui")
+            return gui (args);
+
+        // Hosted plugins expect JUCE's message thread to exist.
+        const juce::ScopedJuceInitialiser_GUI juceInitialiser;
+        juce::var report;
+
+        if (command == "validate" || command == "render" || command == "test")
+            report = processScenario (command, args);
+        else if (command == "params")
+            report = params (args);
+        else if (command == "plugins" || command == "install" || command == "remove")
+            report = dawbox::libraryCommand (command, args);
+        else
+            throw Failure ("Unknown command '" + command + "'. See dawbox --help");
+
+        print (report);
+
+        if ((command == "test" && ! static_cast<bool> (report["passed"])) || static_cast<int> (report["failed"]) > 0)
+            return 2;
+
+        return 0;
     }
     catch (const std::exception& error)
     {
-        std::cerr << "dawbox: " << error.what() << "\n";
+        if (machine)
+        {
+            auto* report = new juce::DynamicObject();
+            report->setProperty ("command", command);
+            report->setProperty ("error", juce::String::fromUTF8 (error.what()));
+            print (report);
+        }
+        else
+        {
+            std::cerr << "dawbox: " << error.what() << "\n";
+        }
+
         return 1;
     }
 }

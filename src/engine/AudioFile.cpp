@@ -2,8 +2,6 @@
 
 #include "Scenario.h"
 
-#include <juce_audio_formats/juce_audio_formats.h>
-
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -11,36 +9,6 @@
 namespace dawbox
 {
 
-namespace
-{
-
-/** Converts one channel to another sample rate, keeping every sound at the
-    same moment in time. */
-std::vector<float> resample (const float* input, int numInput, double fromRate, double toRate)
-{
-    const auto ratio = fromRate / toRate;  // input samples per output sample
-    const auto numOutput = static_cast<int> (std::llround (numInput / ratio));
-
-    // The interpolator answers late by a fixed amount. Ask for that much more
-    // than is wanted, then throw the late start away.
-    const auto latency = static_cast<int> (std::lround (juce::WindowedSincInterpolator::getBaseLatency() / ratio));
-    const auto numProduced = numOutput + latency;
-
-    // It reads past the end of the file to finish the last samples: give it silence.
-    const auto numNeeded = static_cast<size_t> (std::ceil (numProduced * ratio)) + 16;
-    std::vector<float> padded (std::max (numNeeded, static_cast<size_t> (numInput)), 0.0f);
-    std::copy (input, input + numInput, padded.begin());
-
-    std::vector<float> produced (static_cast<size_t> (numProduced), 0.0f);
-    juce::WindowedSincInterpolator interpolator;
-    interpolator.process (ratio, padded.data(), produced.data(), numProduced);
-
-    return { produced.begin() + latency, produced.end() };
-}
-
-} // namespace
-
-//==============================================================================
 juce::AudioBuffer<float> readAudioForSession (const juce::File& file, double sessionRate, juce::StringArray& warnings)
 {
     if (! file.existsAsFile())
@@ -57,67 +25,102 @@ juce::AudioBuffer<float> readAudioForSession (const juce::File& file, double ses
     if (reader->lengthInSamples <= 0 || reader->numChannels == 0)
         throw Failure ("This audio file is empty: " + file.getFullPathName());
 
-    // Whole files are held in memory. Half an hour at 192 kHz still fits; a
-    // file past the limit is not a test loop.
-    if (reader->lengthInSamples > std::numeric_limits<int>::max() / 8)
+    if (reader->sampleRate < 1.0)
+        throw Failure ("Invalid sample rate: " + file.getFullPathName());
+
+    // JUCE fills the second side of a stereo buffer from a mono input. Read
+    // straight into the final buffer at the session rate, even for wide files
+    // whose channels beyond the first two would otherwise be discarded.
+    constexpr auto limit = std::numeric_limits<int>::max() / 8;
+    const auto ratio = reader->sampleRate / sessionRate;
+    const auto converted = static_cast<double> (reader->lengthInSamples) / ratio;
+
+    if (! std::isfinite (converted) || converted < 0.5)
+        throw Failure ("Can't convert this file to the session sample rate: " + file.getFullPathName());
+
+    if (reader->lengthInSamples > limit || converted > limit)
         throw Failure ("This audio file is too long for dawbox to hold in memory: " + file.getFullPathName());
 
     const auto numSamples = static_cast<int> (reader->lengthInSamples);
-    const auto numChannels = static_cast<int> (reader->numChannels);
+    const auto resampling = std::abs (reader->sampleRate - sessionRate) > 1.0e-6;
+    juce::AudioBuffer<float> original (resampling && reader->numChannels == 1 ? 1 : 2, numSamples);
 
-    juce::AudioBuffer<float> original (numChannels, numSamples);
-    reader->read (&original, 0, numSamples, 0, true, true);
+    if (! reader->read (&original, 0, numSamples, 0, true, true))
+        throw Failure ("Failed reading: " + file.getFullPathName());
 
-    const auto needsResampling = std::abs (reader->sampleRate - sessionRate) > 1.0e-6;
-    const auto numSessionSamples = needsResampling ? static_cast<int> (std::llround (numSamples * sessionRate / reader->sampleRate))
-                                                   : numSamples;
+    if (! resampling)
+        return original;
 
-    juce::AudioBuffer<float> stereo (2, numSessionSamples);
+    // The interpolator answers late. Ask for that much more, feeding zeroes
+    // past the end of the input, and drop the late start.
+    const auto length = static_cast<int> (std::llround (converted));
+    const auto latency = static_cast<int> (std::lround (juce::WindowedSincInterpolator::getBaseLatency() / ratio));
+    juce::AudioBuffer<float> stereo (2, length);
+    std::vector<float> samples (static_cast<size_t> (length + latency));
 
-    for (int side = 0; side < 2; ++side)
+    for (int side = 0; side < original.getNumChannels(); ++side)
     {
-        const auto source = juce::jmin (side, numChannels - 1);
-
-        if (needsResampling)
-        {
-            const auto converted = resample (original.getReadPointer (source), numSamples, reader->sampleRate, sessionRate);
-            stereo.copyFrom (side, 0, converted.data(), numSessionSamples);
-        }
-        else
-        {
-            stereo.copyFrom (side, 0, original, source, 0, numSamples);
-        }
+        juce::WindowedSincInterpolator interpolator;
+        interpolator.process (ratio, original.getReadPointer (side), samples.data(), length + latency, numSamples, 0);
+        stereo.copyFrom (side, 0, samples.data() + latency, length);
     }
 
-    if (needsResampling)
-        warnings.add (file.getFileName() + " is " + juce::String (reader->sampleRate) + " Hz and was converted to "
-                      + juce::String (sessionRate) + " Hz, the rate this session runs at.");
+    if (original.getNumChannels() == 1)
+        stereo.copyFrom (1, 0, stereo, 0, 0, length);
+
+    warnings.add (file.getFileName() + " is " + juce::String (reader->sampleRate) + " Hz and was converted to "
+                  + juce::String (sessionRate) + " Hz, the rate this session runs at.");
 
     return stereo;
 }
 
+//==============================================================================
+WavWriter::WavWriter (const juce::File& output, double sampleRate, int channels)
+    : temporary (output, juce::TemporaryFile::useHiddenFile)
+{
+    if (output.isDirectory() || ! output.getParentDirectory().createDirectory())
+        throw Failure ("Can't write to: " + output.getFullPathName());
+
+    auto file = temporary.getFile().createOutputStream (65536);
+
+    if (file == nullptr)
+        throw Failure ("Can't write to: " + output.getFullPathName());
+
+    stream = file.get();
+    std::unique_ptr<juce::OutputStream> destination = std::move (file);
+    writer = juce::WavAudioFormat{}.createWriterFor (destination,
+                                                     juce::AudioFormatWriterOptions{}
+                                                         .withSampleRate (sampleRate)
+                                                         .withNumChannels (channels)
+                                                         .withBitsPerSample (32)
+                                                         .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint));
+
+    if (writer == nullptr)
+        throw Failure ("Can't create the WAV: " + output.getFullPathName());
+}
+
+void WavWriter::write (const juce::AudioBuffer<float>& block)
+{
+    if (writer == nullptr || ! writer->writeFromAudioSampleBuffer (block, 0, block.getNumSamples()))
+        throw Failure ("Failed writing: " + temporary.getTargetFile().getFullPathName());
+}
+
+void WavWriter::finish()
+{
+    if (writer == nullptr || ! writer->flush() || stream->getStatus().failed())
+        throw Failure ("Failed writing: " + temporary.getTargetFile().getFullPathName());
+
+    writer.reset();
+
+    if (! temporary.overwriteTargetFileWithTemporary())
+        throw Failure ("Can't replace: " + temporary.getTargetFile().getFullPathName());
+}
+
 void writeWav (const juce::File& file, const juce::AudioBuffer<float>& audio, double sampleRate)
 {
-    if (! file.getParentDirectory().createDirectory())
-        throw Failure ("Can't create the folder for: " + file.getFullPathName());
-
-    file.deleteFile();
-
-    std::unique_ptr<juce::OutputStream> stream = file.createOutputStream();
-
-    if (stream == nullptr)
-        throw Failure ("Can't write to: " + file.getFullPathName());
-
-    juce::WavAudioFormat wav;
-    const auto writer = wav.createWriterFor (stream,
-                                             juce::AudioFormatWriterOptions{}
-                                                 .withSampleRate (sampleRate)
-                                                 .withNumChannels (audio.getNumChannels())
-                                                 .withBitsPerSample (32)
-                                                 .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint));
-
-    if (writer == nullptr || ! writer->writeFromAudioSampleBuffer (audio, 0, audio.getNumSamples()))
-        throw Failure ("Failed writing: " + file.getFullPathName());
+    WavWriter writer (file, sampleRate, audio.getNumChannels());
+    writer.write (audio);
+    writer.finish();
 }
 
 } // namespace dawbox

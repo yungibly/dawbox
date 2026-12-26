@@ -213,6 +213,9 @@ PluginSlot toPluginSlot (const juce::var& value, const juce::String& where, cons
 
     slot.path = base.getChildFile (toText (reader.require ("path"), reader.path ("path")));
 
+    if (const auto* bypass = reader.find ("bypass"))
+        slot.bypass = toBool (*bypass, reader.path ("bypass"));
+
     if (const auto* state = reader.find ("state"))
         slot.state = base.getChildFile (toText (*state, reader.path ("state")));
 
@@ -404,6 +407,12 @@ Track toTrack (const juce::var& value, const juce::String& where, const juce::Fi
     if (const auto* pan = reader.find ("pan"))
         track.pan = toNumberWithin (*pan, -1.0, 1.0, reader.path ("pan"));
 
+    if (const auto* mute = reader.find ("mute"))
+        track.mute = toBool (*mute, reader.path ("mute"));
+
+    if (const auto* solo = reader.find ("solo"))
+        track.solo = toBool (*solo, reader.path ("solo"));
+
     if (const auto* clips = reader.find ("clips"))
     {
         const auto& list = toList (*clips, reader.path ("clips"));
@@ -485,12 +494,35 @@ Scenario Scenario::parse (const juce::String& json, const juce::File& baseDirect
         throw Failure ("The scenario isn't valid JSON: " + result.getErrorMessage());
 
     Reader reader (parsed, {});
+
+    // JUCE stops at the first complete object. Reject a second scenario or
+    // stray text, skipping braces and escaped quotes inside strings.
+    int depth = 0;
+    juce::juce_wchar quote = 0;
+    for (auto cursor = json.getCharPointer(); ! cursor.isEmpty();)
+    {
+        const auto c = cursor.getAndAdvance();
+        if (quote != 0)
+        {
+            if (c == '\\' && ! cursor.isEmpty())
+                ++cursor;
+            else if (c == quote)
+                quote = 0;
+        }
+        else if (c == '"' || c == '\'')
+            quote = c;
+        else if (c == '{')
+            ++depth;
+        else if (c == '}' && --depth == 0 && ! cursor.findEndOfWhitespace().isEmpty())
+            throw Failure ("Expected one JSON scenario. Remove the extra text after the closing brace.");
+    }
+
     Scenario scenario;
 
     scenario.master.name = "Master";
 
     if (const auto* sampleRate = reader.find ("sampleRate"))
-        scenario.sampleRate = toNumberWithin (*sampleRate, 8000.0, 384000.0, "sampleRate");
+        scenario.sampleRate = toWholeNumberWithin (*sampleRate, 8000, 384000, "sampleRate");
 
     if (const auto* blockSize = reader.find ("blockSize"))
         scenario.blockSize = toWholeNumberWithin (*blockSize, 1, 8192, "blockSize");
@@ -796,6 +828,9 @@ juce::var toVar (const std::vector<PluginSlot>& slots, const juce::File& base)
         auto* object = new juce::DynamicObject();
         object->setProperty ("path", pathFor (slot.path, base));
 
+        if (slot.bypass)
+            object->setProperty ("bypass", true);
+
         if (slot.state != juce::File())
             object->setProperty ("state", pathFor (slot.state, base));
 
@@ -882,6 +917,12 @@ juce::String Scenario::toJson (const juce::File& baseDirectory) const
 
         if (! juce::exactlyEqual (track.gainDb, 0.0))
             object->setProperty ("gain", track.gainDb);
+
+        if (track.mute)
+            object->setProperty ("mute", true);
+
+        if (track.solo)
+            object->setProperty ("solo", true);
 
         if (! juce::exactlyEqual (track.pan, 0.0))
             object->setProperty ("pan", track.pan);

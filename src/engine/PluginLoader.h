@@ -26,6 +26,9 @@ namespace dawbox
 std::unique_ptr<juce::AudioPluginInstance> loadPlugin (const juce::File& bundle, double sampleRate, int blockSize,
                                                        bool fromPrivateCopy = false);
 
+/** The binary files whose dates identify a build on this platform. */
+juce::Array<juce::File> binariesOf (const juce::File& bundle);
+
 /** A short text that is different for every build of the plugin at this path,
     or empty if there is no plugin there (or it is in the middle of being
     replaced). */

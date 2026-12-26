@@ -51,6 +51,26 @@ jobs:
             ccache --max-size=500M
             export CMAKE_CXX_COMPILER_LAUNCHER=ccache CMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
           fi
-          cmake --preset dev
+          cmake --preset dev -DDAWBOX_TEST_WINDOW=ON
           cmake --build --preset dev --parallel 3
-      - run: ctest --preset dev
+      - name: Test the engine, CLI and native window
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a ctest --preset dev
+          else
+            ctest --preset dev
+          fi
+
+  page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv .venv
+          .venv/bin/pip install playwright
+          .venv/bin/playwright install --with-deps chromium webkit
+          .venv/bin/python tests/ui/smoke.py
+          DAWBOX_BROWSER=webkit .venv/bin/python tests/ui/smoke.py

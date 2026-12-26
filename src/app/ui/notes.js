@@ -128,7 +128,9 @@ function openNotes(track, clip) {
   const middle = (Math.min(...numbers) + Math.max(...numbers)) / 2;
   $('notes').scrollTop = (127.5 - middle) * rowHeight - ($('notes').clientHeight - $('roll-ruler').offsetHeight) / 2;
 
-  $('tracks').children[track].scrollIntoView({ block: 'nearest' });
+  const row = $('tracks').children[track];
+  const available = $('session').clientHeight - $('ruler-row').offsetHeight;
+  row.scrollIntoView({ block: row.offsetHeight > available ? 'start' : 'nearest' });
 }
 
 function closeNotes() {
@@ -154,6 +156,15 @@ function updateNotesEditor(previous) {
   }
 
   if (drag) return; // until it ends
+
+  // Holding a key and dragging a fader can return the same state many times.
+  const before = previous.tracks[editing.track]?.clips[editing.clip];
+  const clip = openClip();
+  if (previous !== state && !editing.isAhead && before && before.at === clip.at && before.room === clip.room
+      && before.length === clip.length && before.loop === clip.loop && editing.known === JSON.stringify(clip.notes)
+      && previous.tracks[editing.track].name === state.tracks[editing.track].name
+      && state.length === previous.length && state.beatsPerBar === previous.beatsPerBar
+      && JSON.stringify(state.loop) === JSON.stringify(previous.loop)) return;
 
   takeUpNotes();
   drawNotesEditor();
@@ -211,7 +222,8 @@ function drawNotesEditor() {
 
   $('notes-name').textContent = state.tracks[editing.track].name;
   $('notes-count').textContent = clip.name;
-  [...$('grid').children].forEach((button, index) => button.classList.toggle('on', grids[index] === grid));
+  $('fit').textContent = state.loop.on ? 'Fit loop' : 'Fit all';
+  [...$('grid').children].forEach((button, index) => pressed(button, grids[index] === grid));
   markOpenClip();
 
   followLoop(clip);
@@ -256,7 +268,9 @@ function drawLines() {
 
   // The finest lines that don't crowd: the grid's if they fit, or beats, or bars.
   const sizes = [grid[1](), 1, bar].filter((size) => size > 0).sort((a, b) => a - b);
-  const step = sizes.find((size) => size * beatWidth >= 5) || bar;
+  // Keep the grid bounded for long scenarios and very high zoom levels.
+  const size = sizes.find((candidate) => candidate * beatWidth >= 5) || bar * Math.ceil(5 / (bar * beatWidth));
+  const step = size * Math.max(1, Math.ceil(state.length / size / 4096));
   const lines = [];
   const numbers = [];
 
@@ -265,7 +279,7 @@ function drawLines() {
     lines.push(el('i', { className: kind, style: `left: ${share(i * step)}` }));
   }
 
-  const every = Math.max(1, Math.ceil(24 / (bar * beatWidth))); // number every bar until they would crowd
+  const every = Math.max(1, Math.ceil(28 / (bar * beatWidth)), Math.ceil(state.length / bar / 512)); // number every bar until they would crowd
   for (let i = 0; i * bar < state.length - 1e-6; i += every)
     numbers.push(el('span', { textContent: i + 1, style: `left: ${share(i * bar)}` }));
 
@@ -299,9 +313,12 @@ function drawNotes() {
   editing.notes.forEach((note, index) => draw(note, index, clip.at, false));
 
   // The other times round of a looped clip, to see and not to touch.
-  if (clip.loop) {
-    for (let start = clip.at + clip.room; start < clipEnd && nodes.length < 1000; start += clip.room)
+  if (clip.loop && editing.notes.length && clip.room > 0) {
+    for (let repeat = 1; repeat < 1000 && nodes.length < 1000; ++repeat) {
+      const start = clip.at + repeat * clip.room;
+      if (start >= clipEnd) break;
       editing.notes.forEach((note, index) => start + note.at < clipEnd && draw(note, index, start, true));
+    }
   }
 
   $('roll-notes').replaceChildren(...nodes);
@@ -318,11 +335,6 @@ function drawNotes() {
   // The velocity is that of what is selected, or else what the next note will have.
   const [first] = editing.selected;
   velocityFader.set(first === undefined ? nextVelocity : editing.notes[first].velocity);
-}
-
-/** The playhead, as often as the meters. */
-function moveNotesPlayhead(beat) {
-  if (editing) $('roll-playhead').style.transform = `translateX(${Math.min(1, beat / state.length) * $('roll').clientWidth}px)`;
 }
 
 //==============================================================================
@@ -363,12 +375,12 @@ function noteAt(place) {
 }
 
 function pointerDown(event) {
-  if (event.button !== 0 || event.ctrlKey || drag) return;
+  if (event.button !== 0 || (event.ctrlKey && shortcut === '⌘') || drag) return;
 
   const place = placeOf(event);
   const hit = noteAt(place);
   const { notes, selected } = editing;
-  const adds = event.shiftKey || event.metaKey;
+  const adds = event.shiftKey || event.metaKey || event.ctrlKey;
 
   if (hit && adds && selected.has(hit.index)) {
     selected.delete(hit.index);
@@ -506,6 +518,33 @@ function endDrag(keep) {
 
 //==============================================================================
 
+function historyStep(redo) {
+  send(redo ? 'redo' : 'undo', { track: editing.track, clip: editing.clip });
+}
+
+/** Move the selection together. Never shorten a note just to fit a nudge. */
+function nudge(key, octave) {
+  const vertical = key === 'arrowup' || key === 'arrowdown';
+  const direction = key === 'arrowup' || key === 'arrowright' ? 1 : -1;
+  const pitch = vertical ? direction * (octave ? 12 : 1) : 0;
+  const time = vertical ? 0 : direction * (grid[1]() || 1 / 32);
+  const room = roomIn(openClip());
+  const notes = [...editing.selected].map((index) => editing.notes[index]);
+  if (notes.some(({ note, at, length }) => note + pitch < 0 || note + pitch > 127
+      || at + time < 0 || (time > 0 && at + time + length > room + 1e-6))) return;
+  for (const each of notes) {
+    each.note += pitch;
+    if (time) each.at = tidy(each.at + time);
+  }
+  sendNotes();
+  drawNotes();
+  if (vertical) {
+    hear(notes[0].note, notes[0].velocity);
+    stopHearing();
+    $('roll-notes').querySelector('.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+}
+
 /** The keys that are the editor's while it is open. True if this was one. */
 function notesKey(event) {
   if (!editing) return false;
@@ -519,7 +558,9 @@ function notesKey(event) {
   } else if (key === 'backspace' || key === 'delete') {
     deleteSelected();
   } else if (command && key === 'z') {
-    send(event.shiftKey ? 'redo' : 'undo', { track: editing.track, clip: editing.clip });
+    historyStep(event.shiftKey);
+  } else if (!command && key.startsWith('arrow') && editing.selected.size && !(event.target instanceof HTMLInputElement)) {
+    nudge(key, event.shiftKey);
   } else if (command && key === 'a') {
     editing.selected = new Set(editing.notes.keys());
     drawNotes();
@@ -589,6 +630,12 @@ function setUpNotesEditor() {
 
   $('roll-ruler').addEventListener('click', (event) => locateAt($('roll-ruler'), event));
   $('notes-close').addEventListener('click', closeNotes);
+  $('undo').addEventListener('click', () => historyStep(false));
+  $('redo').addEventListener('click', () => historyStep(true));
+  $('fit').addEventListener('click', () => {
+    shownRange = '';
+    drawNotesEditor();
+  });
 
   // Zooming: Cmd and the scroll wheel, or a pinch, which Safari's engine has
   // events of its own for.

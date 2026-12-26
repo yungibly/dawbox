@@ -31,7 +31,7 @@ without running any plugin code.
 | --- | --- |
 | `kind` | `instrument`, `effect`, or `unknown` if the bundle has no usable manifest. The instrument menu includes unknown builds. |
 | `version` | The version in the manifest, or an empty string. |
-| `build` | The same timestamp and file size stamp the window uses to notice a rebuild. Compare it across runs for a given path. It can change without a version bump. |
+| `build` | The window checks file IDs, timestamps and sizes. Compare this stamp across runs for one path. Reinstalling an identical file can change it. |
 | `status` | `present` if the bundle contains a binary for this platform, otherwise `missingBinary`. |
 | `managed` | Whether dawbox recognizes this copy as one it installed and can remove. |
 
@@ -41,6 +41,11 @@ failure doesn't hide the other results. A working build reports `ready`,
 channel counts, sidechain and MIDI support, and a parameter count. A failed
 build reports `failed` and an `error`. The command exits with code 2 when
 the report's `failed` count is nonzero. Use `dawbox params <path>` for details.
+
+The window shows **Changed** on a slot while the disk build differs from
+the one you hear. **Missing** means its binary is gone. A reload waits
+until every file is present and stable so the current mix can keep playing.
+Click the badge to retry after repairing a build.
 
 ## Replace or remove just one copy
 

@@ -1389,6 +1389,18 @@ public:
             expectFailure (R"({ "tracks": [ { "clips": [ { "file": "noise.wav", "loop": true } ] } ] })", "render.beats");
         }
 
+        beginTest ("A NUL cannot hide a second scenario in a file");
+        {
+            const auto path = folder.getChildFile ("joined.json");
+            constexpr char joined[] = "{\"render\":{\"beats\":1}}\0{\"render\":{\"beats\":2}}";
+            expect (path.replaceWithData (joined, sizeof (joined) - 1));
+            dawbox::Controller controller;
+            expectCommandFails (controller, R"({ "do": "open", "path": "FOLDER/joined.json" })", "NUL");
+
+            expect (path.replaceWithText (R"({ "render": { "beats": 2 } })", true, true));
+            expectEquals (dawbox::Scenario::load (path).renderBeats.value_or (0.0), 2.0, "UTF-16 still works");
+        }
+
         beginTest ("Mistakes about plugins are explained");
         {
             expectFailure (R"({ "render": { "beats": 1 }, "tracks": [ { "plugins": [ { "path": "Some.component" } ] } ] })", "Audio Unit");
@@ -1504,6 +1516,10 @@ public:
             expect (static_cast<bool> (state["loop"]["on"]), "the state shows the loop on");
             expectEquals (static_cast<double> (state["loop"]["start"]), 4.0);
             expectCommandFails (controller, R"({ "do": "setLoop", "start": 4, "end": 2 })", "not after its start");
+
+            controller.handle (command (R"({ "do": "setLoop", "start": 1.5, "end": 2 })"));
+            expectSamples (pump (controller, beat), 1, 0, beat, [] (int k) { return 3 * beat / 2 + k % (beat / 2); }, 0,
+                           "moving the loop behind the playhead starts it at the new left edge");
         }
 
         beginTest ("Live: stop, when already stopped, goes back to the start");
@@ -2398,14 +2414,19 @@ public:
 
             expectSamples (pump (controller, 1024), 1, 0, 1024, [] (int) { return 1.0f; }, 0.0f, "build 1 is running");
             expect (! controller.havePluginsChangedOnDisk(), "nothing has changed yet");
+            const auto status = [&] { return controller.getState()["tracks"][0]["plugins"][0]["diskStatus"].toString(); };
+            expect (status().isEmpty());
 
             // The plugin is rebuilt: build 2 arrives at the same path.
             installed.deleteRecursively();
-            expect (! controller.havePluginsChangedOnDisk(), "a plugin that is missing for a moment is not a change");
+            bool update = false;
+            expect (! controller.havePluginsChangedOnDisk (&update) && update, "show the missing file without reloading");
+            expectEquals (status(), juce::String ("missing"));
             dawbox::copyBundle (juce::File (DAWBOX_PROBE_B), installed);
 
-            expect (! controller.havePluginsChangedOnDisk(), "a change is not acted on the first time it is seen");
-            expect (controller.havePluginsChangedOnDisk(), "but is once it has settled");
+            expect (! controller.havePluginsChangedOnDisk (&update) && update, "show the replacement while it settles");
+            expectEquals (status(), juce::String ("changed"));
+            expect (controller.havePluginsChangedOnDisk (&update) && ! update, "ready to reload with the same status");
             expect (! controller.havePluginsChangedOnDisk(), "and is reported only once");
             expectSamples (pump (controller, 1024), 1, 0, 1024, [] (int) { return 1.0f; }, 0.0f, "build 1 keeps running until asked");
 
@@ -2415,12 +2436,36 @@ public:
             expectSamples (played, 1, 0, 1024, [] (int) { return 2.0f; }, 0.0f, "build 2 is running");
             expectSamples (played, 0, 0, 1024, [&] (int k) { return 0.25f * noise.getSample (0, 2048 + k); }, 1.0e-7f, "with its state, at the same place");
             expect (! controller.havePluginsChangedOnDisk(), "and there is nothing more to reload");
+            expect (status().isEmpty(), "the warning clears once the new build is running");
         }
     }
 
     void copiesLoadedFrom()
     {
        #if JUCE_LINUX
+        beginTest ("Closing the output pipe early cannot publish a failed copy");
+        {
+            // Simulate cp making part of a bundle, closing its output and
+            // only then exiting with an error.
+            const auto tool = folder.getChildFile ("copy-tools/cp");
+            expect (tool.getParentDirectory().createDirectory().wasOk());
+            expect (tool.replaceWithText ("#!/bin/sh\nmkdir \"$3\" || exit 1\nexec >/dev/null 2>&1\nsleep 0.1\nexit 7\n",
+                                          false, false, "\n"));
+            expect (tool.setExecutePermission (true));
+            const auto path = setEnvironment ("PATH", tool.getParentDirectory().getFullPathName() + ":/bin:/usr/bin");
+            const juce::ScopeGuard restore { [&] { setEnvironment ("PATH", path); } };
+            const auto destination = folder.getChildFile ("partial/Probe.vst3");
+            try
+            {
+                dawbox::copyBundle (juce::File (DAWBOX_PROBE_A), destination);
+                expect (false, "a failed copy must throw");
+            }
+            catch (const dawbox::Failure&)
+            {
+                expect (! destination.exists() && ! destination.getParentDirectory().containsSubDirectories());
+            }
+        }
+
         const auto probeCopiesIn = [] (const juce::File& copies)
         {
             return copies.findChildFiles (juce::File::findDirectories, true, "Probe.vst3").size();
@@ -2500,9 +2545,27 @@ public:
             expectEquals (result.playedSamples, beat / 2);
             expectSamples (result.audio, 0, 0, beat / 2, [&] (int k) { return noise.getSample (0, k + beat / 4); }, 0, "from the custom start");
 
+            // The saved range is explicit on reopening. Keep it until
+            // the user asks to follow the resized loop.
+            controller.handle (command (R"({ "do": "reload" })"));
+            controller.handle (command (R"({ "do": "setLoop", "start": 0.5, "end": 0.75 })"));
+            const auto range = controller.getState()["render"];
+            expectEquals (static_cast<double> (range["from"]), 0.25);
+            expectEquals (static_cast<double> (range["beats"]), 0.5);
+            controller.handle (command (R"({ "do": "renderOneLoop" })"));
+            const auto loop = controller.getState()["render"];
+            expectEquals (static_cast<double> (loop["from"]), 0.5);
+            expectEquals (static_cast<double> (loop["beats"]), 0.25);
+            expectEquals (static_cast<double> (loop["tail"]), 0.125);
+            const auto resized = dawbox::render (save());
+            expectEquals (resized.playedSamples, beat / 4);
+            expectEquals (resized.tailSamples, 6000);
+            expectSamples (resized.audio, 0, 0, beat / 4, [&] (int k) { return noise.getSample (0, k + beat / 2); }, 0, "the resized loop");
+
             controller.handle (command (R"({ "do": "setLoop", "start": 0.25, "end": 1 })"));
             expectEquals (save().renderBeats.value_or (-1.0), 0.75, "the inferred duration follows the loop");
             controller.handle (command (R"({ "do": "setLoop", "on": false })"));
+            expectCommandFails (controller, R"({ "do": "renderOneLoop" })", "loop");
             expect (! save().renderBeats, "without a loop the source still determines the duration");
 
             controller.handle (opening ("explicit.json", R"({ "render": { "beats": 2 } })"));
@@ -2535,6 +2598,52 @@ public:
             reopened.handle (command (R"({ "do": "open", "path": "FOLDER/saved/copy.json" })"));
             reopened.handle (command (R"({ "do": "play" })"));
             expectNoise (pump (reopened, 4096), 0, 4096, 0.0625f, 0.5f, 1.0e-6f, "played from the saved file");
+        }
+
+        beginTest ("Live: a knob turned in the plugin stays unsaved across a rebuild, automation stays clean");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("knob.json", R"({ "tracks": [ { "clips": [ { "file": "noise.wav" } ],
+                "plugins": [ { "path": "PROBE", "params": { "gain": 1 } } ] } ] })"));
+            const auto expectEdited = [&] (bool edited)
+            {
+                expect (controller.hasUnsavedChanges() == edited);
+                expect (static_cast<bool> (controller.getState()["unsaved"]) == edited);
+            };
+            expectEdited (false);
+            controller.getPlugin (0, 0)->getParameters()[0]->setValueNotifyingHost (0.25f);
+            expectEdited (true);
+            controller.handle (command (R"({ "do": "reloadPlugins" })"));
+            expectEdited (true);
+            controller.handle (command (R"({ "do": "save" })"));
+            expectEdited (false);
+            const auto saved = dawbox::render (dawbox::Scenario::load (controller.getFile()));
+            expectNoise (saved.audio, 0, beat, 0.25f, 1.0f, 0, "the saved knob setting");
+
+            controller.handle (opening ("automated.json", R"({ "tracks": [ { "plugins": [ { "path": "PROBE",
+                "params": { "report": "gain" }, "automation": { "gain": [[0, 0], [1, 1]] } } ] } ] })"));
+            controller.handle (command (R"({ "do": "play" })"));
+            expectSamples (pump (controller, beat, 480), 1, 0, beat, [] (int k) { return (k / 480) / 50.0; }, 1.0e-6f, "the automated knob");
+            expectEdited (false);
+        }
+
+        beginTest ("Live: a failed second state file leaves the previous scenario and first state intact");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("two.json", R"({ "tracks": [ { "plugins": [ { "path": "PROBE" }, { "path": "PROBE_B" } ] } ] })"));
+            controller.handle (command (R"({ "do": "setGain", "track": 0, "gain": -3 })"));
+            const auto destination = folder.getChildFile ("failed/copy.json");
+            const auto first = destination.getSiblingFile ("copy-1-1.state");
+            const auto second = destination.getSiblingFile ("copy-1-2.state");
+            expect (second.createDirectory().wasOk());
+            expect (first.replaceWithText ("previous state"));
+            expect (destination.replaceWithText ("{}"));
+            expectCommandFails (controller, R"({ "do": "saveAs", "path": "FOLDER/failed/copy.json" })", "copy-1-2.state");
+            expectEquals (first.loadFileAsString(), juce::String ("previous state"));
+            expectEquals (destination.loadFileAsString(), juce::String ("{}"));
+            expect (second.isDirectory());
+            expectEquals (destination.getParentDirectory().getNumberOfChildFiles (juce::File::findFilesAndDirectories), 3, "no staging files left");
+            expect (controller.getFile() == folder.getChildFile ("two.json") && controller.hasUnsavedChanges());
         }
 
         beginTest ("Live: reload takes the file as it is on disk now");
@@ -2580,6 +2689,23 @@ public:
             expectFailure (R"({ "tracks": [ { "mute": "yes" } ] })", "tracks[0].mute");
             expectFailure (R"({ "tracks": [ { "solo": 1 } ] })", "tracks[0].solo");
             expectFailure (R"({ "master": { "plugins": [ { "path": "PROBE", "bypass": 0 } ] } })", "master.plugins[0].bypass");
+        }
+
+        beginTest ("Solo only clears all prior solos and unmutes the chosen track");
+        {
+            dawbox::Controller live;
+            live.handle (opening ("solo.json", R"({ "tracks": [
+                { "solo": true, "clips": [ { "file": "noise.wav" } ] },
+                { "mute": true, "pan": -1, "clips": [ { "file": "noise.wav" } ] },
+                { "solo": true, "clips": [ { "file": "noise.wav" } ] } ] })"));
+            live.handle (command (R"({ "do": "soloOnly", "track": 1 })"));
+            const auto tracks = live.getState()["tracks"];
+            expect (! static_cast<bool> (tracks[0]["solo"]) && ! static_cast<bool> (tracks[2]["solo"]));
+            expect (static_cast<bool> (tracks[1]["solo"]) && ! static_cast<bool> (tracks[1]["mute"]));
+            pump (live, 512);  // let the faders settle
+            live.handle (command (R"({ "do": "play" })"));
+            expectNoise (pump (live, 512), 0, 512, 1, 0, 0, "only the chosen track, panned left");
+            expectCommandFails (live, R"({ "do": "soloOnly", "track": "master" })", "master");
         }
 
         beginTest ("A bypassed master preserves stereo samples and latency exactly");
@@ -2660,6 +2786,15 @@ public:
             expectEquals (controller.getState()["available"].size(), 2, "the window is offered both");
             expectEquals (controller.getState()["available"][1]["label"].toString(), juce::String ("other build"));
 
+            // Reinstall a byte-identical build to guarantee the size and
+            // modification time match even on a fast local file system.
+            controller.handle (opening ("installed.json", R"({ "tracks": [ { "plugins": [ { "path": "Plugins/Probe.vst3" } ] } ] })"));
+            expect (! controller.havePluginsChangedOnDisk());
+            dawbox::installPlugin (juce::File (DAWBOX_PROBE_A), {});
+            expect (dawbox::buildStampOf (everyday) != installed[0].build, "a replacement has its own identity");
+            expect (! controller.havePluginsChangedOnDisk(), "the replacement must settle first");
+            expect (controller.havePluginsChangedOnDisk(), "the window sees a reinstall even with the same size and date");
+
             // What kind each is, from what the build says of itself.
             const auto synth = dawbox::installPlugin (juce::File (DAWBOX_PROBE_SYNTH), {});
             const auto kinds = dawbox::listInstalledPlugins();
@@ -2692,6 +2827,27 @@ public:
 
             setEnvironment ("HOME", usualHome);
             setEnvironment ("DAWBOX_PLUGINS", usualPlugins);
+        }
+
+        beginTest ("A linked system plugin folder remains outside dawbox's private library");
+        {
+            const auto home = folder.getChildFile ("linked-home");
+            const auto shared = folder.getChildFile ("other-drive/VST3");
+            expect (home.createDirectory().wasOk() && shared.createDirectory().wasOk());
+            expect (shared.createSymbolicLink (home.getChildFile (".vst3"), false));
+            const auto usualHome = setEnvironment ("HOME", home.getFullPathName());
+            const auto usualPlugins = setEnvironment ("DAWBOX_PLUGINS", shared.getChildFile ("private").getFullPathName());
+            try
+            {
+                dawbox::checkedPluginFolder();
+                expect (false, "a child of the linked collection is still a system location");
+            }
+            catch (const dawbox::Failure& failure)
+            {
+                expect (juce::String (failure.what()).contains ("system plugin folders"));
+            }
+            setEnvironment ("DAWBOX_PLUGINS", usualPlugins);
+            setEnvironment ("HOME", usualHome);
         }
        #endif
     }

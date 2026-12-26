@@ -51,18 +51,15 @@ print('''
     doc.install "README.md", "docs"
   end
 
-  def post_install
-    # Preserve the bundle's file ID and its install receipt. All copies
-    # stay in Homebrew's cellar and are removed with the keg.
-    previous = installed_kegs(from_tap: true).reject { |keg| keg.to_s == prefix.to_s }
-                            .max_by(&:version)
-    return unless previous
-
-    library = previous/"libexec/Plugins"
-    return unless library.directory? && !library.symlink?
-    return if (libexec/"Plugins").exist?
-
-    File.rename library, libexec/"Plugins"
+  # Move only on upgrade, after the new keg is installed. The rack is
+  # Homebrew's directory for this formula's versions. Moving preserves
+  # the bundles' file IDs, signatures and install receipts.
+  post_install_steps do
+    unless_path_exists "libexec/Plugins", base: :prefix do
+      if_path_exists "*/libexec/Plugins", base: :rack do
+        move "*/libexec/Plugins", "libexec/Plugins", source_base: :rack, source_glob: true, overwrite: false
+      end
+    end
   end
 
   def caveats

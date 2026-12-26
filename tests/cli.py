@@ -56,6 +56,39 @@ with tempfile.TemporaryDirectory(prefix="dawbox cli ") as directory:
     assert "build" in controls["Report"]["choices"]
     assert "choices" not in controls["Delay"]
 
+    # Different spellings of the same VST3 control cannot fight each other.
+    gain_id = controls["Gain"]["id"]
+    effect = {"path": str(probe)}
+    case = {"render": {"from": 1, "beats": 0.01}, "tracks": [{"plugins": [effect]}]}
+    for section, settings in [
+        ("params", {"gain": 0.25, "Gain": 0.5}),
+        ("automation", {gain_id: [[0, 0.5]], "Gain": [[0, 0.75]]}),
+    ]:
+        effect[section] = settings
+        error = run("validate", "-", source=case, status=1)["error"]
+        assert "tracks[0].plugins[0]." + section in error and all(key in error for key in settings), error
+        del effect[section]
+
+    # The starting value follows automation even when its key is an alias.
+    # Probe writes the gain to the right channel, so compare against the audio.
+    effect["params"] = {"gain": 0.25, "report": "gain"}
+    effect["automation"] = {gain_id: [[0, 0.5], [1, 0.75]]}
+    result = run("test", "-", "--fail-on-warning", source=case)
+    plugin = result["plugins"][0]
+    assert plugin["automated"] == ["gain"] and set(plugin["params"]) == {"gain", "report"}
+    assert float(plugin["params"]["gain"]) == result["channels"][1]["dcOffset"] == 0.75
+    assert run("validate", "-", source=case)["plugins"] == [plugin]
+    del effect["params"]["gain"]
+    only_lane = run("validate", "-", source=case)["plugins"][0]
+    assert only_lane["automated"] == [gain_id] and float(only_lane["params"][gain_id]) == 0.75
+
+    # A menu typo must not let the plugin silently test its default choice.
+    for section, value in [("params", "typo"), ("automation", [[0, "typo"]])]:
+        case["tracks"][0]["plugins"] = [{"path": str(probe), section: {"report": value}}]
+        failed = run("test", "-", "--fail-on-warning", source=case, status=2)
+        warning, = failed["warnings"]
+        assert section + ".report" in warning and "typo" in warning and "input" in warning, warning
+
     # Bypassing an effect before the first instrument creates no audio for
     # the instrument to replace, so a warning would fail a valid test.
     for synth in instruments:

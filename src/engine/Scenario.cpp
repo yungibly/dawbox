@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace dawbox
 {
@@ -483,7 +484,23 @@ Scenario Scenario::load (const juce::File& file)
     if (! file.existsAsFile())
         throw Failure ("No scenario at: " + file.getFullPathName());
 
-    return parse (file.loadFileAsString(), file.getParentDirectory());
+    juce::MemoryBlock data;
+    if (! file.loadFileAsData (data) || data.getSize() > static_cast<size_t> (std::numeric_limits<int>::max()))
+        throw Failure ("Can't read the scenario: " + file.getFullPathName());
+
+    // JUCE strings stop at the first NUL, which could hide a second
+    // scenario. Check whole code units so BOM-marked UTF-16 still works.
+    const auto wide = data.getSize() >= 2 && (juce::CharPointer_UTF16::isByteOrderMarkBigEndian (data.getData())
+                                           || juce::CharPointer_UTF16::isByteOrderMarkLittleEndian (data.getData()));
+    const size_t width = wide ? 2 : 1;
+    if (data.getSize() % width != 0)
+        throw Failure ("The scenario isn't valid JSON: incomplete UTF-16 character in " + file.getFullPathName());
+
+    for (size_t i = 0; i < data.getSize(); i += width)
+        if (data[i] == 0 && data[i + width - 1] == 0)
+            throw Failure ("The scenario isn't valid JSON: unexpected NUL in " + file.getFullPathName());
+
+    return parse (juce::String::createStringFromData (data.getData(), static_cast<int> (data.getSize())), file.getParentDirectory());
 }
 
 Scenario Scenario::parse (const juce::String& json, const juce::File& baseDirectory)

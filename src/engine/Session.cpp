@@ -815,6 +815,13 @@ juce::String displayedValue (const juce::AudioProcessorParameter& parameter)
     return (parameter.getText (parameter.getValue(), 64) + " " + parameter.getLabel()).trim();
 }
 
+/** Name and lane, if any, of one resolved control in the scenario. */
+struct Control
+{
+    juce::AudioProcessorParameter* parameter;
+    juce::String name, lane;
+};
+
 //==============================================================================
 /** A loaded plugin sitting on a track, set up the way the scenario asks. */
 class HostedPlugin
@@ -848,20 +855,61 @@ public:
         report.path = slot.path.getFullPathName();
         report.takesMidi = instance->acceptsMidi();
 
+        // Source IDs, VST3 numbers and display names can all address the same
+        // knob. One initial setting plus one lane is fine. Two competing
+        // settings or two lanes would silently make JSON order significant.
+        std::vector<Control> controls;
+        const auto resolve = [&] (const juce::String& key, bool automated)
+        {
+            auto* parameter = &findParameter (*instance, key);
+            const auto prior = std::find_if (controls.begin(), controls.end(), [parameter] (const Control& control)
+            {
+                return control.parameter == parameter;
+            });
+
+            if (prior == controls.end())
+                controls.push_back ({ parameter, key, automated ? key : juce::String() });
+            else if (automated && prior->lane.isEmpty())
+                prior->lane = key;
+            else
+                throw Failure (setting + (automated ? ".automation" : ".params") + " sets the same parameter twice: \""
+                               + (automated ? prior->lane : prior->name) + "\" and \"" + key + "\"");
+
+            return parameter;
+        };
+
+        // A misspelt choice can be silently translated to the first item by a
+        // plugin. Show the actual choice so --fail-on-warning can catch it.
+        const auto normalise = [&] (const juce::AudioProcessorParameter& parameter, const ParamValue& value,
+                                    const juce::String& key, std::optional<double> beat = std::nullopt)
+        {
+            const auto amount = toNormalised (parameter, value);
+            if (value.text.isNotEmpty() && parameter.isDiscrete() && parameter.getNumSteps() <= 64)
+            {
+                const auto shown = parameter.getText (amount, 64).trim();
+                const auto text = value.text.trim();
+                if (! text.equalsIgnoreCase (shown) && ! text.equalsIgnoreCase ((shown + " " + parameter.getLabel()).trim()))
+                    warnings.add (setting + (beat ? ".automation." : ".params.") + key
+                                  + (beat ? " at beat " + juce::String (*beat) : juce::String())
+                                  + ": " + report.name + " interpreted \"" + value.text + "\" as \"" + shown + "\".");
+            }
+
+            return amount;
+        };
+
         for (const auto& [name, value] : slot.params)
         {
-            auto& parameter = findParameter (*instance, name);
-            parameter.setValue (toNormalised (parameter, value));
-            report.params.emplace_back (name, displayedValue (parameter));
+            auto* parameter = resolve (name, false);
+            parameter->setValue (normalise (*parameter, value, name));
         }
 
         for (const auto& drawn : slot.automation)
         {
             Lane lane;
-            lane.parameter = &findParameter (*instance, drawn.param);
+            lane.parameter = resolve (drawn.param, true);
 
             for (const auto& point : drawn.points)
-                lane.curve.points.emplace_back (point.beat, toNormalised (*lane.parameter, point.value));
+                lane.curve.points.emplace_back (point.beat, normalise (*lane.parameter, point.value, drawn.param, point.beat));
 
             lanes.push_back (std::move (lane));
         }
@@ -874,6 +922,13 @@ public:
         instance->setNonRealtime (! options.realtime);
         instance->setRateAndBufferSizeDetails (options.sampleRate, options.blockSize);
         instance->prepareToPlay (options.sampleRate, options.blockSize);
+
+        for (const auto& control : controls)
+        {
+            report.params.emplace_back (control.name, displayedValue (*control.parameter));
+            if (control.lane.isNotEmpty())
+                report.automated.add (control.name);
+        }
 
         report.latencySamples = instance->getLatencySamples();
         realtime = options.realtime;
@@ -1232,11 +1287,30 @@ void AudioCache::releaseUnused()
     std::erase_if (entries, [] (const auto& item) { return item.second.audio.use_count() == 1; });
 }
 
-struct Session::Impl
+struct Session::Impl final : juce::AudioProcessorListener
 {
     Impl (const Scenario& scenario, const SessionOptions& optionsIn)
         : options (optionsIn), timing (optionsIn.sampleRate, scenario.tempo), transport (scenario, timing)
     {
+    }
+
+    // VST3 sends both editor changes and processor feedback through the same
+    // listener. Ignore MIDI controller and meter updates from process(), while
+    // still catching a simultaneous edit on the UI thread. Host automation
+    // calls setValue directly, without notifying listeners.
+    inline static thread_local bool processing = false;
+    std::atomic<bool> pluginEdits { false };
+
+    void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override
+    {
+        if (! processing)
+            pluginEdits.store (true);
+    }
+
+    void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& change) override
+    {
+        if (change.nonParameterStateChanged || (change.programChanged && ! processing))
+            pluginEdits.store (true);
     }
 
     TrackPlayer& playerFor (int track)
@@ -1401,14 +1475,23 @@ Session::Session (const Scenario& scenario, const SessionOptions& options, Audio
     s.mix.setSize (2, options.blockSize);
 
     setLoop (scenario.loop);
+
+    // Wait until all settings are restored and all plugins prepared.
+    if (options.realtime)
+        s.forEachPlugin ([&] (HostedPlugin& plugin) { plugin.getInstance().addListener (&s); });
 }
 
-Session::~Session() = default;
+Session::~Session()
+{
+    if (impl->options.realtime)
+        impl->forEachPlugin ([this] (HostedPlugin& plugin) { plugin.getInstance().removeListener (impl.get()); });
+}
 
 //==============================================================================
 int Session::process (juce::AudioBuffer<float>& output, int startSample, int numSamples)
 {
     auto& s = *impl;
+    const juce::ScopedValueSetter<bool> inProcess (Impl::processing, true);
 
     if (const auto target = s.moveRequested.exchange (-1); target >= 0)
         s.position = target;
@@ -1496,6 +1579,9 @@ void Session::moveTo (Position position)
 
 Session::Position Session::getPosition() const { return impl->positionForOthers.load(); }
 
+bool Session::hasPluginEdits() const { return impl->pluginEdits.load(); }
+void Session::clearPluginEdits() { impl->pluginEdits.store (false); }
+
 void Session::setMix (const Scenario& scenario)
 {
     impl->updateMix (scenario, false);
@@ -1543,6 +1629,11 @@ void Session::setLoop (std::optional<std::pair<double, double>> beats)
 
         s.loopStart = start;
         s.loopEnd = end;
+
+        // Moving the loop behind the live playhead would otherwise leave it
+        // running past the loop forever. Explicit offline starts stay exact.
+        if (s.options.realtime && getPosition() >= end)
+            moveTo (start);
     }
 
     s.transport.setLoop (beats);

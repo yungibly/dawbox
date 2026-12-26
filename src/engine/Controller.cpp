@@ -14,11 +14,13 @@
 //   { "do": "setTempo", "tempo": 96 }
 //   { "do": "setLoop", "start": 0, "end": 16 }     sets the loop and switches it on
 //   { "do": "setLoop", "on": false }               switches it off (or on), keeping its range
+//   { "do": "renderOneLoop" }                      follow the current loop when saving, keeping the tail
 //
 //   { "do": "setGain", "track": 0, "gain": -3 }    decibels
 //   { "do": "setPan", "track": 0, "pan": -0.5 }    -1 left .. 1 right
 //   { "do": "setMute", "track": 0, "on": true }
 //   { "do": "setSolo", "track": 0, "on": true }
+//   { "do": "soloOnly", "track": 0 }               unmute and solo this track, clear every other solo
 //   { "do": "setBypass", "track": 0, "slot": 0, "on": true }
 //   { "do": "refreshPlugins" }                     reread the private library
 //   { "do": "renameTrack", "track": 0, "name": "Keys" }
@@ -56,6 +58,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <tuple>
 
 namespace dawbox
 {
@@ -125,6 +128,63 @@ juce::File fileOf (const juce::var& command, const char* key)
 double beatsPerBar (const Scenario& scenario)
 {
     return scenario.numerator * 4.0 / scenario.denominator;
+}
+
+// The range shown on the page must be the one the CLI gets on save.
+auto renderRange (const Scenario& scenario)
+{
+    auto from = scenario.renderFrom;
+    auto beats = scenario.renderBeats;
+
+    if (scenario.loop && ! beats)
+    {
+        if (juce::exactlyEqual (from, 0.0))
+            from = scenario.loop->first;
+
+        beats = scenario.loop->second - scenario.loop->first;
+    }
+
+    return std::pair { from, beats };
+}
+
+// Prepare every file beside its destination before changing any of them.
+// Keep the old states until the JSON (published last) also succeeds.
+struct PendingSave
+{
+    explicit PendingSave (const juce::File& target) : staged (target), previous (target)
+    {
+        if (target.isDirectory() || target.isSymbolicLink()
+            || (target.exists() && ! target.copyFileTo (previous.getFile())))
+            throw Failure ("Can't safely replace " + target.getFullPathName());
+    }
+
+    juce::TemporaryFile staged, previous;
+};
+
+void publishSave (const std::vector<std::unique_ptr<PendingSave>>& pending)
+{
+    for (auto it = pending.begin(); it != pending.end(); ++it)
+    {
+        if ((*it)->staged.overwriteTargetFileWithTemporary())
+            continue;
+
+        auto error = "Can't write " + (*it)->staged.getTargetFile().getFullPathName();
+        while (it != pending.begin())
+        {
+            const auto& old = (*--it)->previous;
+            const auto ok = old.getFile().existsAsFile() ? old.overwriteTargetFileWithTemporary()
+                                                         : old.getTargetFile().deleteFile();
+            if (! ok)
+            {
+                const auto recovery = old.getTargetFile().getNonexistentSibling();
+                if (old.getFile().moveFileTo (recovery))
+                    error += "\nPrevious state saved at " + recovery.getFullPathName();
+                else
+                    error += "\nCan't restore " + old.getTargetFile().getFullPathName();
+            }
+        }
+        throw Failure (error);
+    }
 }
 
 juce::var pair (const juce::var& first, const juce::var& second)
@@ -298,6 +358,9 @@ void Controller::replaceSession (const Scenario& next, std::optional<double> sta
     auto fresh = std::make_unique<Session> (next, sessionOptions, cache, freshWarnings);
     fresh->setPlaying (keepPlaying);
 
+    if (! startBeat)
+        dirty = hasUnsavedChanges();
+
     if (onPluginsWillChange)
         onPluginsWillChange();
 
@@ -310,7 +373,7 @@ void Controller::replaceSession (const Scenario& next, std::optional<double> sta
 
     document = next;
     warnings = freshWarnings;
-    loadedStamps = stampsOnDisk();
+    observedStamps = loadedStamps = stampsOnDisk();
     settlingStamps.clear();
     reportedStamps.clear();
 }
@@ -329,9 +392,18 @@ juce::StringArray Controller::stampsOnDisk() const
     return stamps;
 }
 
-bool Controller::havePluginsChangedOnDisk()
+bool Controller::havePluginsChangedOnDisk (bool* statusChanged)
 {
     const auto now = stampsOnDisk();
+
+    if (statusChanged != nullptr)
+        *statusChanged = now != observedStamps;
+
+    if (now != observedStamps)
+    {
+        observedStamps = now;
+        inventory.reset();
+    }
 
     // A plugin that is missing is probably in the middle of being replaced.
     if (now == loadedStamps || now == reportedStamps || now.contains (juce::String()))
@@ -495,9 +567,32 @@ void Controller::handle (const juce::var& command)
         document.loop = loop;
         dirty = true;
     }
+    else if (what == "renderOneLoop")
+    {
+        if (! document.loop)
+            throw Failure ("Turn on a loop before using it for the render.");
+
+        document.renderFrom = 0.0;
+        document.renderBeats.reset();
+        dirty = true;
+    }
 
     //==========================================================================
     // Mixer
+    else if (what == "soloOnly")
+    {
+        const auto index = trackIndex (command);
+        if (index == -1)
+            throw Failure ("The master has no solo");
+
+        for (size_t i = 0; i < document.tracks.size(); ++i)
+            document.tracks[i].solo = i == static_cast<size_t> (index);
+
+        document.tracks[static_cast<size_t> (index)].mute = false;
+        const juce::SpinLock::ScopedLockType lock (sessionLock);
+        session->setMix (document);
+        dirty = true;
+    }
     else if (what == "setGain" || what == "setPan" || what == "setMute" || what == "setSolo")
     {
         const auto index = trackIndex (command);
@@ -533,6 +628,7 @@ void Controller::handle (const juce::var& command)
     }
     else if (what == "refreshPlugins")
     {
+        observedStamps = stampsOnDisk();
         inventory.reset();
     }
     else if (what == "renameTrack")
@@ -807,15 +903,14 @@ void Controller::save (const juce::File& destination)
     if (! folder.createDirectory())
         throw Failure ("Can't create the folder: " + folder.getFullPathName());
 
-    // A loop created here needs a finite render length when opened in
-    // the CLI. Keep explicit render instructions written by the user.
-    if (toWrite.loop && ! toWrite.renderBeats)
-    {
-        if (juce::exactlyEqual (toWrite.renderFrom, 0.0))
-            toWrite.renderFrom = toWrite.loop->first;
+    std::tie (toWrite.renderFrom, toWrite.renderBeats) = renderRange (document);
 
-        toWrite.renderBeats = toWrite.loop->second - toWrite.loop->first;
-    }
+    std::vector<std::unique_ptr<PendingSave>> pending;
+    const auto stage = [&] (const juce::File& target)
+    {
+        pending.push_back (std::make_unique<PendingSave> (target));
+        return pending.back()->staged.getFile();
+    };
 
     // Each plugin's state goes in a file of its own beside the scenario.
     const auto writeStates = [&] (Track& track, const juce::String& label)
@@ -829,7 +924,7 @@ void Controller::save (const juce::File& destination)
 
             const auto stateFile = folder.getChildFile (stem + "-" + label + "-" + juce::String (static_cast<int> (slot) + 1) + ".state");
 
-            if (! stateFile.replaceWithData (plugin.stateData.getData(), plugin.stateData.getSize()))
+            if (! stage (stateFile).replaceWithData (plugin.stateData.getData(), plugin.stateData.getSize()))
                 throw Failure ("Can't write: " + stateFile.getFullPathName());
 
             plugin.state = stateFile;
@@ -841,14 +936,17 @@ void Controller::save (const juce::File& destination)
 
     writeStates (toWrite.master, "master");
 
-    if (! destination.replaceWithText (toWrite.toJson (folder)))
+    if (! stage (destination).replaceWithText (toWrite.toJson (folder)))
         throw Failure ("Can't write: " + destination.getFullPathName());
+
+    publishSave (pending);
 
     // Continue following the loop on the next save in this session.
     toWrite.renderBeats = document.renderBeats;
     toWrite.renderFrom = document.renderFrom;
     document = std::move (toWrite);
     file = destination;
+    session->clearPluginEdits();
     dirty = false;
 }
 
@@ -866,8 +964,11 @@ juce::var Controller::getState() const
 
         for (const auto& slot : track.plugins)
         {
+            const auto index = static_cast<int> (nextReport);
             const auto& report = reports[nextReport++];
             auto* plugin = new juce::DynamicObject();
+            if (observedStamps[index] != loadedStamps[index])
+                plugin->setProperty ("diskStatus", observedStamps[index].isEmpty() ? "missing" : "changed");
             plugin->setProperty ("name", report.name);
             plugin->setProperty ("version", report.version);
             plugin->setProperty ("path", slot.path.getFullPathName());
@@ -998,13 +1099,19 @@ juce::var Controller::getState() const
     auto* state = new juce::DynamicObject();
     state->setProperty ("file", file.getFullPathName());
     state->setProperty ("name", file == juce::File() ? juce::String ("Untitled") : file.getFileNameWithoutExtension());
-    state->setProperty ("unsaved", dirty);
+    state->setProperty ("unsaved", hasUnsavedChanges());
     state->setProperty ("sampleRate", options.sampleRate);
     state->setProperty ("tempo", document.tempo);
     state->setProperty ("timeSignature", pair (document.numerator, document.denominator));
     state->setProperty ("beatsPerBar", bar);
     state->setProperty ("length", std::ceil (furthest / bar - 1.0e-9) * bar);
     state->setProperty ("loop", loop);
+    const auto [from, beats] = renderRange (document);
+    auto* render = new juce::DynamicObject();
+    render->setProperty ("from", from);
+    render->setProperty ("beats", beats ? juce::var (*beats) : juce::var());
+    render->setProperty ("tail", document.tailSeconds);
+    state->setProperty ("render", render);
     state->setProperty ("tracks", tracks);
     state->setProperty ("master", master);
     state->setProperty ("pluginFolder", folder.getFullPathName());

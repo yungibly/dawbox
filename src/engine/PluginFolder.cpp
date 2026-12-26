@@ -134,11 +134,15 @@ juce::File checkedPluginFolder()
    #endif
 
     // Parent links (e.g. Homebrew's opt path) are fine. Keep the original
-    // path for saved scenarios, but also check where it actually points.
+    // path for saved scenarios. A system folder may itself be a link,
+    // for example to a plugin collection on another drive.
     const auto absolute = canonical (folder);
-    for (const auto& path : reserved)
+    for (const auto& location : reserved)
+    {
+        const auto path = canonical (location);
         if (absolute == path || absolute.isAChildOf (path) || path.isAChildOf (absolute))
             throw Failure ("Choose a private folder outside the system plugin folders: " + folder.getFullPathName());
+    }
 
     if (folder.isSymbolicLink() || (folder.exists() && ! folder.isDirectory()))
         throw Failure ("Expected a private folder, not a link or file: " + folder.getFullPathName());

@@ -32,8 +32,11 @@ dawbox render effect.json before.wav
   automation. Stepped parameters include `steps` and up to 64 `choices`.
   For a larger range, use the normalized value or the plugin's display text.
 - `validate` loads the audio, states and plugins, checks routing, and resolves
-  the render length and latency. Inspect `plugins[].params` to see how the
-  plugin interpreted your settings. Validation skips audio processing.
+  the render length and latency. Inspect `plugins[].params` for the effective
+  values at the render start, including automation. `plugins[].automated`
+  lists the keys driven by lanes when present. A text value that maps to a
+  different menu choice warns for discrete controls with up to 64 steps.
+  Use `test --fail-on-warning` to catch it. Validation skips audio processing.
 - `test` processes the entire master, including the tail, and checks for
   non-finite samples. Add limits to catch silence, clipping or a change in
   output. No audio file is created.

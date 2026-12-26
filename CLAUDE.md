@@ -59,16 +59,18 @@ owns the engine, the architecture and correctness.
   put the editor back. Run that one on a scratch copy of a plugin in `out/`.
   `DAWBOX_SELFTEST=notes` opens the first clip of notes in the page, adds a
   note to it, and reports whether the session has it.
-  On Linux the program is `build/dev/app.noindex/dawbox`, and on a machine
-  with no screen it needs `xvfb-run -a` in front. Only `1`, `editor` and
-  `notes` have been run there; `reload` looks for the Mac's kind of plugin
-  bundle.
+  On either platform use `build/dev/dawbox gui <scenario.json>`. Configure
+  with `-DDAWBOX_TEST_WINDOW=ON` to check the native window, editor,
+  rebuild and note input using disposable copies in CTest. On headless
+  Linux run `xvfb-run -a ctest --preset dev`.
 - Never start playback in the real window from an agent session unless the
   user asks: it comes out of their speakers. The self-tests never play.
 
 ## The user's copy
 
-The user opens dawbox from `/Applications` on their Mac. That copy changes
+For the Homebrew installation, use `dawbox gui [scenario.json]` on both
+platforms. Release and uninstall behavior is in `docs/releasing.md`.
+The separate source install in `/Applications` on the user's Mac changes
 only when `cmake --build --preset release --target install-app` is run. Both
 commands here are the Mac's: from Linux, say what is ready to be installed or
 opened and leave it for a session on the Mac.

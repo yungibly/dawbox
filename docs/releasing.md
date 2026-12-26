@@ -42,7 +42,9 @@ then uninstalls. The original VST3 stays in the build tree.
 
 `brew install yungibly/tap/dawbox` installs one command. Use `dawbox gui`
 for the app. No copy in Applications, login item, service or separate
-desktop shortcut is needed. The macOS app is ad-hoc signed. On Linux use a
+desktop shortcut is needed. Use an up-to-date Homebrew with support for
+`post_install_steps`. The macOS app is ad-hoc signed. Linux archives target
+Ubuntu 24.04 or a compatible system with recent glibc and libstdc++. Use a
 desktop with X11 or XWayland, GTK 3, WebKitGTK 4.1, ALSA, Fontconfig and
 FreeType. On Ubuntu 24.04, `sudo apt install libwebkit2gtk-4.1-0 libasound2t64`
 supplies the window's runtime dependencies on a typical desktop. The CLI

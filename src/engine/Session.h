@@ -30,10 +30,11 @@ struct PluginReport
     bool takesMidi = false;          // whether notes could go to it at all
     bool playsMidi = false;          // whether the track's notes and controllers go to it
 
-    /** Each parameter the scenario set, under the name the scenario used, with
-        the value the plugin shows for it: the check that "-3" was taken as
-        -3 dB and not as something else. */
+    /** Values displayed at the first sample, after applying the state, static
+        settings and automation. Each control appears once, using its key from
+        params if present, otherwise its key from automation. */
     std::vector<std::pair<juce::String, juce::String>> params;
+    juce::StringArray automated;  // which of the reported keys follow a lane
 };
 
 /** Audio files already read and converted, so a file used by several clips, or
@@ -110,6 +111,10 @@ public:
     /** Sidechains take their signal before mute, solo, pan and gain. */
     void setMix (const Scenario& scenario);
     void setBypass (int track, int slot, bool bypass);
+
+    /** Plugin editor changes since loading or last saving the live session. */
+    bool hasPluginEdits() const;
+    void clearPluginEdits();
 
     /** The actual audio in the session, even if its source file has since
         moved or changed. Index counts only audio clips on this track. */

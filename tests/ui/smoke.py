@@ -21,7 +21,9 @@ def exercise(page):
     page.goto("http://dawbox.test/index.html")
     press = page.keyboard.press
     expect = page.wait_for_function
-    first = lambda selector: page.locator(selector).first
+    def first(selector):
+        return page.locator(selector).first
+
     expect("window.dawboxSelfTest?.().tracks === 4")
     assert page.locator(".clip canvas").count() == 5
 
@@ -45,8 +47,10 @@ def exercise(page):
     first(".mute").click()
     expect("state.tracks[0].mute && document.querySelector('.track').classList.contains('silent')")
     assert page.evaluate("state.tracks[0].gain === -6.5")
-    first(".solo").click()
+    press("s")
     expect("state.tracks[0].solo && document.querySelectorAll('.silent').length >= 3")
+    press("m")
+    expect("!state.tracks[0].mute")
     first(".power").click()
     expect("state.tracks[0].plugins[0].bypass && document.querySelector('.bypassed')")
     assert page.evaluate("window.original === document.querySelector('canvas')")
@@ -69,6 +73,12 @@ def exercise(page):
     page.mouse.move(start, y)
     page.mouse.up()
     expect("state.loop.start === 4 && state.loop.end === 12")
+    page.mouse.click(start + rect["width"] * 5 / 8, y)  # Beat 14 is outside the loop.
+    press("Space")
+    expect("$('play').classList.contains('playing')")
+    assert page.evaluate("parseFloat($('position').textContent) >= 4")
+    press("Space")
+    expect("!$('play').classList.contains('playing')")
     first(".clip").click()
     expect("state.loop.start === 0 && state.loop.end === 16")
     press("l")
@@ -77,6 +87,14 @@ def exercise(page):
     expect("$('play').classList.contains('playing')")
     press("Space")
     expect("!$('play').classList.contains('playing')")
+    # Hold the true peak while starting the meter decay from the visible top.
+    assert page.evaluate("""() => {
+        const meter = makeMeter();
+        meter.update(1000);
+        meter.update(0);
+        return meter.node.querySelector('.peak').textContent === '60.0' &&
+            meter.node.querySelector('i').style.transform !== 'translateX(100%)';
+    }""")
     page.evaluate("onMeters({beat:1, playing:false, peaks:[0,0,0,0], master:1.5})")
     assert page.locator("#master .over").count() == 1
     page.click("#master .peak")
@@ -101,6 +119,8 @@ def exercise(page):
 
     # An extra labeled build can be removed. A build in use cannot.
     press("p")
+    # Closing the roll can deliver a deferred scroll after the next shortcut.
+    page.evaluate("$('session').dispatchEvent(new Event('scroll'))")
     expect("document.activeElement.type === 'search'")
     assert page.locator(".remove").count() == 0
     page.fill(".install input", "test B")
@@ -126,6 +146,16 @@ def exercise(page):
     expect("state.tracks.length === 1 && state.tracks[0].clips[0].notes.length === 1")
     page.click("#addAudio")
     expect("state.tracks.length === 2")
+    # A looping audio source and a simultaneous note clip both stay reachable.
+    page.evaluate('''() => {
+        const track = state.tracks[0];
+        const clips = [state.tracks[1].clips[0], ...track.clips];
+        onState({...state, tracks: [{...track, clips}]});
+    }''')
+    expect("document.querySelectorAll('.clip').length === 2")
+    audio = first(".clip:not(.notes)").bounding_box()
+    midi = first(".clip.notes").bounding_box()
+    assert audio["y"] + audio["height"] <= midi["y"]
     assert not errors and not page.evaluate("dawboxSelfTest().errors"), errors
 
 
@@ -133,7 +163,7 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = os.getenv("DAWBOX_BROWSER", "chromium")
         engine = getattr(playwright, browser)
-        executable = shutil.which("chromium") if browser == "chromium" else None
+        executable = None if Path(engine.executable_path).exists() else shutil.which(browser)
         with engine.launch(executable_path=executable) as instance:
             exercise(instance.new_page())
     print("dawbox UI smoke passed")

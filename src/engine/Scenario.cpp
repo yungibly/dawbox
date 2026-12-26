@@ -494,12 +494,35 @@ Scenario Scenario::parse (const juce::String& json, const juce::File& baseDirect
         throw Failure ("The scenario isn't valid JSON: " + result.getErrorMessage());
 
     Reader reader (parsed, {});
+
+    // JUCE stops at the first complete object. Reject a second scenario or
+    // stray text, skipping braces and escaped quotes inside strings.
+    int depth = 0;
+    juce::juce_wchar quote = 0;
+    for (auto cursor = json.getCharPointer(); ! cursor.isEmpty();)
+    {
+        const auto c = cursor.getAndAdvance();
+        if (quote != 0)
+        {
+            if (c == '\\' && ! cursor.isEmpty())
+                ++cursor;
+            else if (c == quote)
+                quote = 0;
+        }
+        else if (c == '"' || c == '\'')
+            quote = c;
+        else if (c == '{')
+            ++depth;
+        else if (c == '}' && --depth == 0 && ! cursor.findEndOfWhitespace().isEmpty())
+            throw Failure ("Expected one JSON scenario. Remove the extra text after the closing brace.");
+    }
+
     Scenario scenario;
 
     scenario.master.name = "Master";
 
     if (const auto* sampleRate = reader.find ("sampleRate"))
-        scenario.sampleRate = toNumberWithin (*sampleRate, 8000.0, 384000.0, "sampleRate");
+        scenario.sampleRate = toWholeNumberWithin (*sampleRate, 8000, 384000, "sampleRate");
 
     if (const auto* blockSize = reader.find ("blockSize"))
         scenario.blockSize = toWholeNumberWithin (*blockSize, 1, 8192, "blockSize");

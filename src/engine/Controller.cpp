@@ -286,6 +286,14 @@ void Controller::replaceSession (const Scenario& next, std::optional<double> sta
 
     // Build the new session first. If anything about it fails, this throws and
     // the old one carries on untouched.
+    // Drop unused media after the discarded session has been destroyed, even
+    // if a later file or plugin failed to load partway through construction.
+    const juce::ScopeGuard trimCache { [this]
+    {
+        cache.releaseUnused();
+        std::erase_if (waveforms, [] (const auto& item) { return item.first.expired(); });
+    } };
+
     juce::StringArray freshWarnings;
     auto fresh = std::make_unique<Session> (next, sessionOptions, cache, freshWarnings);
     fresh->setPlaying (keepPlaying);
@@ -300,8 +308,6 @@ void Controller::replaceSession (const Scenario& next, std::optional<double> sta
 
     fresh.reset();  // the old session and its plugins go here, outside the lock
 
-    cache.releaseUnused();
-    std::erase_if (waveforms, [] (const auto& item) { return item.first.expired(); });
     document = next;
     warnings = freshWarnings;
     loadedStamps = stampsOnDisk();
@@ -592,17 +598,18 @@ void Controller::handle (const juce::var& command)
         }
         else
         {
-            juce::StringArray ignored;
-            const auto audio = cache.get (source, options.sampleRate, ignored);
             track.clips.emplace_back().file = source;
 
-            // Whole beats when the file is close to them, which it is when the
-            // tempo matches.
-            const auto beats = audio->getNumSamples() / (options.sampleRate * 60.0 / next.tempo);
-            const auto whole = std::round (beats);
-
             if (setsLoop)
+            {
+                // Whole beats when the file is close to them, which it is when
+                // the tempo matches. The session picks up any warnings below.
+                juce::StringArray ignored;
+                const auto audio = cache.get (source, options.sampleRate, ignored);
+                const auto beats = audio->getNumSamples() / (options.sampleRate * 60.0 / next.tempo);
+                const auto whole = std::round (beats);
                 next.loop = std::pair { 0.0, whole >= 1.0 && std::abs (beats - whole) < 0.02 ? whole : beats };
+            }
         }
 
         next.tracks.push_back (std::move (track));
@@ -802,9 +809,11 @@ void Controller::save (const juce::File& destination)
 
     // A loop created here needs a finite render length when opened in
     // the CLI. Keep explicit render instructions written by the user.
-    if (toWrite.loop && ! toWrite.renderBeats && juce::exactlyEqual (toWrite.renderFrom, 0.0))
+    if (toWrite.loop && ! toWrite.renderBeats)
     {
-        toWrite.renderFrom = toWrite.loop->first;
+        if (juce::exactlyEqual (toWrite.renderFrom, 0.0))
+            toWrite.renderFrom = toWrite.loop->first;
+
         toWrite.renderBeats = toWrite.loop->second - toWrite.loop->first;
     }
 
@@ -892,6 +901,7 @@ juce::var Controller::getState() const
             // How long the clip plays for, in beats. A looped clip with no
             // length has none: it plays to the end of whatever is shown.
             std::optional<double> length = clip.length;
+            auto cycle = clip.loopBeats;
 
             auto* object = new juce::DynamicObject();
 
@@ -903,18 +913,16 @@ juce::var Controller::getState() const
                 if (wave.isEmpty())
                     wave = envelope (*audio);
 
-                const auto beats = session->toBeats (audio->getNumSamples());
+                cycle = session->toBeats (audio->getNumSamples());
                 object->setProperty ("wave", wave);
-                object->setProperty ("sourceLength", beats);
-
-                if (! length && ! clip.loop)
-                    length = beats;
+                object->setProperty ("sourceLength", cycle);
             }
-            else if (! length && ! clip.loop)
-                length = clip.notesEnd();
 
-            if (length.has_value())
-                lastClipEnd = juce::jmax (lastClipEnd, clip.at + *length);
+            if (! length && ! clip.loop)
+                length = clip.hasNotes() ? clip.notesEnd() : cycle;
+
+            // An open-ended clip needs room on the timeline for at least one pass.
+            lastClipEnd = juce::jmax (lastClipEnd, clip.at + length.value_or (cycle));
 
             const auto numNotes = static_cast<int> (clip.notes.size());
 

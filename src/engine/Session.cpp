@@ -1093,7 +1093,11 @@ PluginChain loadChain (const Track& track, const juce::String& setting, bool has
                                                          setting + ".plugins[" + juce::String (static_cast<int> (slot)) + "]",
                                                          options, playHead, startBeat, warnings));
 
-        if (hasSound && ! track.plugins[slot].bypass && ! chain.back()->takesAudio())
+        // A bypassed slot passes on whatever audio was already there.
+        if (track.plugins[slot].bypass)
+            continue;
+
+        if (hasSound && ! chain.back()->takesAudio())
             warnings.add (chain.back()->getReport().name + " on " + track.name
                           + " takes no audio in, so what comes before it there is not heard.");
 
@@ -1206,12 +1210,20 @@ AudioCache::Audio AudioCache::get (const juce::File& file, double sampleRate, ju
     const auto key = file.getFullPathName() + " @ " + juce::String (sampleRate);
     const auto modified = file.getLastModificationTime();
 
-    if (const auto found = entries.find (key); found != entries.end() && found->second.modified == modified)
-        return found->second.audio;
+    auto found = entries.find (key);
 
-    auto audio = std::make_shared<const juce::AudioBuffer<float>> (readAudioForSession (file, sampleRate, warnings));
-    entries[key] = { audio, modified };
-    return audio;
+    if (found == entries.end() || found->second.modified != modified)
+    {
+        juce::StringArray messages;
+        auto audio = std::make_shared<const juce::AudioBuffer<float>> (readAudioForSession (file, sampleRate, messages));
+        found = entries.insert_or_assign (key, Entry { std::move (audio), modified, std::move (messages) }).first;
+    }
+
+    // Report conversions once per session, even when reusing decoded audio.
+    for (const auto& message : found->second.warnings)
+        warnings.addIfNotAlreadyThere (message);
+
+    return found->second.audio;
 }
 
 //==============================================================================

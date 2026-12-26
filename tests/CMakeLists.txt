@@ -86,7 +86,7 @@ target_compile_definitions(dawbox_tests PRIVATE
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME engine COMMAND dawbox_tests)
 add_test(NAME cli COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/cli.py"
-         "$<TARGET_FILE:dawbox>" "${probe_a}")
+         "$<TARGET_FILE:dawbox>" "${probe_a}" "${synth}")
 add_test(NAME library COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/library.py"
          "$<TARGET_FILE:dawbox>" "${probe_a}" "${probe_b}" "${synth}")
 

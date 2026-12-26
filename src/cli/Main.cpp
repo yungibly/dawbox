@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <fcntl.h>
+#include <filesystem>
 #include <iostream>
 #include <iterator>
 #include <unistd.h>
@@ -34,6 +35,9 @@ dawbox::Scenario loadScenario (const juce::String& path)
         return dawbox::Scenario::load (resolve (path));
 
     const std::string text (std::istreambuf_iterator<char> (std::cin), {});
+    if (text.find ('\0') != std::string::npos)
+        throw Failure ("The scenario isn't valid JSON: unexpected NUL in stdin");
+
     return dawbox::Scenario::parse (juce::String::fromUTF8 (text.c_str()), juce::File::getCurrentWorkingDirectory());
 }
 
@@ -83,11 +87,30 @@ juce::var renderReport (const dawbox::RenderInfo& result)
 
 void checkOutput (const juce::File& output, const juce::String& path, const dawbox::Scenario& scenario)
 {
-    const auto id = output.getFileIdentifier();
+    // Resolve the parent, even for a file that doesn't exist yet. A link to
+    // the build directory mustn't let a render change a signed VST3 bundle.
+    const auto physical = [] (const juce::File& file)
+    {
+        std::error_code error;
+        const auto resolved = std::filesystem::weakly_canonical (file.getFullPathName().toStdString(), error);
+        if (error)
+            throw Failure ("Can't resolve " + file.getFullPathName() + ": " + error.message());
+
+        return juce::File (resolved.string());
+    };
+
+    const auto parent = physical (output.getParentDirectory());
+    const auto existing = output.exists();
     const auto protect = [&] (const juce::File& input)
     {
-        if (input != juce::File() && (output == input || output.isAChildOf (input)
-                                     || (id != 0 && input.getFileIdentifier() == id)))
+        if (input == juce::File())
+            return;
+
+        std::error_code error;
+        const auto same = existing && std::filesystem::equivalent (output.getFullPathName().toStdString(),
+                                                                   input.getFullPathName().toStdString(), error);
+        const auto source = input.isDirectory() ? physical (input) : input;
+        if (same || output == input || output.isAChildOf (input) || parent == source || parent.isAChildOf (source))
             throw Failure ("The output would overwrite a scenario input: " + input.getFullPathName());
     };
 

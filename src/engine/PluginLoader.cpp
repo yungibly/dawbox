@@ -9,6 +9,7 @@
 
 #if JUCE_LINUX
  #include <sys/stat.h>
+ #include <sys/utsname.h>
 #endif
 
 namespace dawbox
@@ -77,14 +78,18 @@ juce::File privateCopyOf (const juce::File& bundle)
 juce::Array<juce::File> binariesOf (const juce::File& bundle)
 {
    #if JUCE_LINUX
-    // A Linux VST3 keeps its code in a folder named after the kind of machine
-    // it runs on: Contents/x86_64-linux/Probe.so
-    juce::Array<juce::File> binaries;
+    // Match Steinberg's Linux loader, including the current machine name.
+    // A README or an ARM library cannot make an x86 build usable.
+    struct utsname machine {};
+    if (::uname (&machine) != 0)
+        return {};
 
-    for (const auto& folder : bundle.getChildFile ("Contents").findChildFiles (juce::File::findDirectories, false, "*-linux"))
-        binaries.addArray (folder.findChildFiles (juce::File::findFiles, false));
+    const auto binary = bundle.getChildFile ("Contents").getChildFile (juce::String (machine.machine) + "-linux")
+                              .getChildFile (bundle.getFileNameWithoutExtension() + ".so");
+    if (binary.existsAsFile())
+        return { binary };
 
-    return binaries;
+    return {};
    #else
     return bundle.getChildFile ("Contents/MacOS").findChildFiles (juce::File::findFiles, false);
    #endif

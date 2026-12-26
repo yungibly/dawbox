@@ -105,6 +105,13 @@ with tempfile.TemporaryDirectory(prefix="dawbox library ") as directory:
 
     # A build can disappear on disk while the other builds are still useful.
     shutil.rmtree(other / "Contents")
+    if sys.platform == "linux":
+        wrong = other / "Contents" / "other-linux"
+        wrong.mkdir(parents=True)
+        (wrong / "Probe.so").write_bytes(b"unrelated")
+        native = other / "Contents" / (os.uname().machine + "-linux")
+        native.mkdir()
+        (native / "README").write_text("No binary")
     assert next(p for p in run("plugins")["plugins"] if p["label"] == "no sidechain")["status"] == "missingBinary"
     checked = run("plugins", "--check", code=2)
     assert checked["failed"] == 1

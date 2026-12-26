@@ -1609,6 +1609,48 @@ public:
             expectNoise (pump (controller, 2 * beat), 0, 2 * beat, 1.0f, 1.0f, 0.0f, "twice round");
         }
 
+        beginTest ("Live: the timeline shows a full pass of an open-ended audio clip starting after the first bar");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("late.json", R"({ "tracks": [ { "clips": [ { "file": "noise.wav", "at": 8, "loop": true } ] } ] })"));
+            const auto state = controller.getState();
+            expectEquals (static_cast<double> (state["length"]), 12.0);
+            expect (state["tracks"][0]["clips"][0]["length"].isVoid(), "the clip itself still has no end");
+        }
+
+        beginTest ("Live: a conversion warning follows cached audio once per session");
+        {
+            dawbox::Controller controller;
+            const auto add = command (R"({ "do": "addTrack", "file": "FOLDER/click44.wav" })");
+            controller.handle (add);
+            expect (controller.getState()["warnings"][0].toString().contains ("click44.wav"));
+            controller.handle (add);
+            expectEquals (controller.getState()["warnings"].size(), 1, "two tracks use the same conversion");
+            controller.handle (command (R"({ "do": "setTempo", "tempo": 80 })"));
+            expect (controller.getState()["warnings"][0].toString().contains ("click44.wav"));
+            controller.prepare (44100.0, 512);
+            expectEquals (controller.getState()["warnings"].size(), 0, "no conversion at the original sample rate");
+        }
+
+        beginTest ("Live: a failed open releases the audio it read before the error");
+        {
+            dawbox::Controller controller;
+            const auto source = folder.getChildFile ("changed.wav");
+            const juce::Time stamp (1700000000000LL);
+            dawbox::writeWav (source, noise, 48000.0);
+            expect (source.setLastModificationTime (stamp));
+            folder.getChildFile ("broken.json").replaceWithText (R"({ "tracks": [
+                { "clips": [ { "file": "changed.wav" }, { "file": "missing.wav" } ] } ] })");
+            expectCommandFails (controller, R"({ "do": "open", "path": "FOLDER/broken.json" })", "missing.wav");
+
+            // Give the replacement the same cache key and timestamp. A stale
+            // entry left behind by the failed open would play for one beat.
+            dawbox::writeWav (source, noise, 24000.0);
+            expect (source.setLastModificationTime (stamp));
+            controller.handle (command (R"({ "do": "addTrack", "file": "FOLDER/changed.wav" })"));
+            expectEquals (static_cast<double> (controller.getState()["tracks"][0]["clips"][0]["sourceLength"]), 2.0);
+        }
+
         beginTest ("Live: plugins can be added and removed, and a failed change leaves everything as it was");
         {
             dawbox::Controller controller;
@@ -1926,6 +1968,7 @@ public:
             expectEquals (clips[1]["name"].toString(), juce::String ("1 note"));
             expectEquals (static_cast<double> (clips[1]["at"]), 2.0);
             expect (clips[1]["length"].isVoid() && static_cast<bool> (clips[1]["loop"]), "looped for ever");
+            expectEquals (static_cast<double> (controller.getState()["length"]), 8.0, "room for its whole four-beat pattern");
 
             controller.handle (command (R"({ "do": "saveAs", "path": "FOLDER/saved/notes.json" })"));
 
@@ -2435,6 +2478,38 @@ public:
             for (int channel = 0; channel < 2; ++channel)
                 expectSamples (second.audio, channel, 0, first.audio.getNumSamples(),
                                [&] (int k) { return first.audio.getSample (channel, k); }, 0.0f, "renders identically");
+        }
+
+        beginTest ("Live: a new loop supplies a render duration without losing a custom start or tail");
+        {
+            dawbox::Controller controller;
+            controller.handle (opening ("range.json", R"({ "render": { "from": 0.25, "tail": 0.125 },
+                "tracks": [ { "clips": [ { "file": "noise.wav" } ] } ] })"));
+            const auto save = [&]
+            {
+                controller.handle (command (R"({ "do": "save" })"));
+                return dawbox::Scenario::load (controller.getFile());
+            };
+
+            controller.handle (command (R"({ "do": "setLoop", "start": 0.5, "end": 1 })"));
+            const auto saved = save();
+            expectEquals (saved.renderFrom, 0.25);
+            expectEquals (saved.tailSeconds, 0.125);
+            expectEquals (saved.renderBeats.value_or (-1.0), 0.5);
+            const auto result = dawbox::render (saved);
+            expectEquals (result.playedSamples, beat / 2);
+            expectSamples (result.audio, 0, 0, beat / 2, [&] (int k) { return noise.getSample (0, k + beat / 4); }, 0, "from the custom start");
+
+            controller.handle (command (R"({ "do": "setLoop", "start": 0.25, "end": 1 })"));
+            expectEquals (save().renderBeats.value_or (-1.0), 0.75, "the inferred duration follows the loop");
+            controller.handle (command (R"({ "do": "setLoop", "on": false })"));
+            expect (! save().renderBeats, "without a loop the source still determines the duration");
+
+            controller.handle (opening ("explicit.json", R"({ "render": { "beats": 2 } })"));
+            controller.handle (command (R"({ "do": "setLoop", "start": 1, "end": 4 })"));
+            const auto explicitRange = save();
+            expectEquals (explicitRange.renderFrom, 0.0);
+            expectEquals (explicitRange.renderBeats.value_or (-1.0), 2.0);
         }
 
         beginTest ("Live: saving writes a scenario, with each plugin's state, that renders what was playing");

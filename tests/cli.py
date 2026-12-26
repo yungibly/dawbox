@@ -9,13 +9,15 @@ import tempfile
 import wave
 
 
-binary, probe = (Path(arg).resolve() for arg in sys.argv[1:])
+binary, probe, *instruments = (Path(arg).resolve() for arg in sys.argv[1:])
 
 
 def run(*args, source=None, status=0, machine=True):
+    if source is not None and not isinstance(source, str):
+        source = json.dumps(source)
     process = subprocess.run(
         [binary, *(["--json"] if machine else []), *args],
-        input=json.dumps(source) if source is not None else "",
+        input=source or "",
         cwd=root, text=True, capture_output=True, timeout=30,
     )
     assert process.returncode == status, (args, process.returncode, process.stdout, process.stderr)
@@ -35,12 +37,33 @@ with tempfile.TemporaryDirectory(prefix="dawbox cli ") as directory:
     assert "missing" in run("validate", "missing.json", machine=False, status=1)
     assert "tracks[0].pan" in run("validate", "-", source={"tracks": [{"pan": 2}]}, status=1)["error"]
     assert "render.beats" in run("validate", "-", source={"loop": [0, 4]}, status=1)["error"]
+    assert "sampleRate" in run("validate", "-", source={"sampleRate": 48000.75}, status=1)["error"]
+
+    # A pipe or file must hold exactly one scenario, even with braces in a name.
+    one = json.dumps({"render": {"beats": 1}, "tracks": [{"name": 'Voice "}" \\'}]})
+    assert run("validate", "-", source=one + " \t\n")["samples"] == 24000
+    for extra in (" trailing", "\n" + one, " ]"):
+        (root / "extra.json").write_text(one + extra)
+        assert "one JSON" in run("validate", "extra.json", status=1)["error"]
+        assert "one JSON" in run("validate", "-", source=one + extra, status=1)["error"]
+    assert "JSON" in run("validate", "-", source=one + "\0tail", status=1)["error"]
+    quiet = run("test", "-", "--min-peak-db", "-200", source=one, status=2)
+    assert quiet["channels"][0]["peakDb"] == -200 and quiet["failures"]
 
     params = run("params", probe)
     controls = {p["name"]: p for p in params["params"]}
     assert controls["Gain"]["id"] and controls["Gain"]["automatable"]
     assert "build" in controls["Report"]["choices"]
     assert "choices" not in controls["Delay"]
+
+    # Bypassing an effect before the first instrument creates no audio for
+    # the instrument to replace, so a warning would fail a valid test.
+    for synth in instruments:
+        notes = {"clips": [{"notes": [{"note": 60}]}], "plugins": [{"path": str(synth)}]}
+        expected = run("test", "-", "--fail-on-warning", source={"tracks": [notes]})
+        notes["plugins"].insert(0, {"path": str(probe), "bypass": True})
+        dry = run("test", "-", "--fail-on-warning", source={"tracks": [notes]})
+        assert dry["channels"] == expected["channels"] and not dry["warnings"]
 
     # Uneven blocks and latency longer than a block expose alignment mistakes.
     with wave.open(str(root / "audio.wav"), "wb") as wav:
@@ -123,3 +146,11 @@ with tempfile.TemporaryDirectory(prefix="dawbox cli ") as directory:
         previous = path.read_bytes()
         assert "overwrite" in run("render", filename, path, status=1)["error"]
         assert path.read_bytes() == previous
+
+    # New files have no file identifier. Follow parent links before rendering
+    # so that even an empty output path cannot modify an input plugin bundle.
+    (root / "Local.vst3").mkdir()
+    inside = alias / "Local.vst3" / "new" / "result.wav"
+    plugin = {"master": {"plugins": [{"path": "Local.vst3"}]}, "render": {"beats": 1}}
+    assert "overwrite" in run("render", "-", inside, source=plugin, status=1)["error"]
+    assert not inside.parent.exists()

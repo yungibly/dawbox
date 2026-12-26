@@ -204,6 +204,8 @@ svg {
 #tracks .track:nth-child(5n+4) { --ink: #f6a98e; --tint: #5c3e39; }
 #tracks .track:nth-child(5n+5) { --ink: #ead17b; --tint: #554b2c; }
 .track .strip { box-shadow: inset 3px 0 var(--ink); }
+.track.active .strip { background: #30343b; }
+.track.active .track-name { color: var(--ink); }
 .track .lane, #bars {
   background-image: linear-gradient(to right, #363940 1px, transparent 1px), linear-gradient(to right, #23262b 1px, transparent 1px);
   background-size: var(--bar) 100%, var(--beat) 100%;

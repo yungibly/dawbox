@@ -41,6 +41,14 @@ dawbox render effect.json before.wav
   replaces the destination only after finishing the file. Keep output paths
   separate from the scenario, source files, plugin bundles and saved states.
 
+Set `sampleRate` to a whole number from 8,000 to 384,000 Hz. WAV headers
+store whole Hz, so the saved file and its comparison use the same rate.
+
+Use `"bypass": true` on an effect for a dry comparison with the same timing.
+MIDI stays routed to the first slot that accepts it. Bypassing that slot
+won't send notes to the next instrument. For a different instrument, change
+the slot's `path` or use a separate track.
+
 ## Compare two builds
 
 After rebuilding the VST3 at the same path, run the scenario again against
@@ -61,8 +69,9 @@ length of the render. No resampling, extra padding or time shift is applied.
 The `reference` object reports `peakErrorDb`, `rmsErrorDb` and the number of
 individual samples outside the tolerance (`mismatches`). If any differ,
 `firstMismatch` identifies the first affected frame, counting from zero
-after latency compensation. A format or length mismatch fails the check
-without comparing samples.
+after latency compensation. `reference.nanOrInf` counts non-finite samples
+in the reference itself. Any such sample fails the check, even with a
+tolerance. A format or length mismatch fails without comparing samples.
 
 Both commands stream the master in blocks. The session still holds input
 clips in memory. A long render or reference comparison needs no extra
@@ -70,10 +79,10 @@ full-length output buffer.
 
 ## Feed a scenario directly
 
-Use `-` for the scenario in `validate`, `test` or `render`. Relative paths
-then start at the current working directory. For a file on disk they start
-at the scenario's parent directory. For instance, this smoke test needs no
-plugin or fixture and should report 24,000 silent frames.
+Use `-` for the scenario in `validate`, `test` or `render`. Send one JSON
+object per invocation. Relative paths start at the current working directory
+for stdin and at the scenario's parent directory for a file. This smoke test
+needs no plugin or fixture and should report 24,000 silent frames.
 
 ```sh
 printf '%s\n' '{"render":{"beats":1}}' | dawbox --json test -
@@ -118,7 +127,8 @@ are indented and errors go to stderr.
 The master peak is the largest absolute sample on either channel, including
 the tail. `--min-peak-db` and `--max-peak-db` are inclusive. All dB options
 accept finite numbers between -200 and 200. Comparisons use unrounded
-amplitudes. Reports round dB to two places, with a floor of -200.
+amplitudes. Reports round dB to two places, with a display floor of -200.
+Silence displays as -200 but falls below even `--min-peak-db -200`.
 `--fail-on-warning` also fails a test if `warnings` contains an entry, such
 as a sample rate conversion.
 

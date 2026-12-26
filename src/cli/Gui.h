@@ -1,5 +1,6 @@
 #pragma once
 
+#include <engine/PrivateFolder.h>
 #include <engine/Scenario.h>
 #include <cerrno>
 #include <cstring>
@@ -12,7 +13,7 @@ inline int gui (const juce::StringArray& args)
     if (args.size() > 1)
         throw dawbox::Failure ("Usage: dawbox gui [scenario.json]");
 
-    const auto directory = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getParentDirectory();
+    const auto directory = dawbox::executableFile().getParentDirectory();
 
    #if JUCE_MAC
     const auto binary = juce::String ("dawbox.app/Contents/MacOS/dawbox");

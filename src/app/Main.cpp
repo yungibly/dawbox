@@ -19,11 +19,13 @@
 //   DAWBOX_SELFTEST=notes                              the same as 1, but first opens the first clip of notes on the page, adds a
 //                                                      note to it there, and reports whether the session has it
 
+#include <engine/PrivateFolder.h>
 #include <engine/Controller.h>
 #include <engine/PluginFolder.h>
 #include <engine/PluginLoader.h>
 
 #include <juce_audio_devices/juce_audio_devices.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 
@@ -522,10 +524,14 @@ private:
             else if (what == "chooseSaveAs" || (what == "save" && controller.getFile() == juce::File()))
                 saveThen ([] {}, true);
             else if (what == "chooseAudio")
-                choose ("Add audio", "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.m4a;*.caf", false, [this] (const juce::File& chosen)
+            {
+                juce::AudioFormatManager formats;
+                formats.registerBasicFormats();
+                choose ("Add audio", formats.getWildcardForAllFormats(), false, [this] (const juce::File& chosen)
                 {
                     run (command ("addTrack", { { "file", chosen.getFullPathName() } }));
-                });
+                }, true);
+            }
             else if (what == "choosePlugin")
                 choose ("Choose a plugin", "*.vst3", false, [this, track = fromPage["track"]] (const juce::File& chosen)
                 {
@@ -569,7 +575,7 @@ private:
         if (installing.valid())
             throw dawbox::Failure ("Wait for the current plugin install to finish.");
 
-        auto folder = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getParentDirectory();
+        auto folder = dawbox::executableFile().getParentDirectory();
 
        #if JUCE_MAC
         const auto helpers = folder.getSiblingFile ("Helpers");
@@ -663,7 +669,8 @@ private:
 
     // Dialogs and windows.
 
-    void choose (const juce::String& title, const juce::String& pattern, bool saving, std::function<void (const juce::File&)> whenChosen)
+    void choose (const juce::String& title, const juce::String& pattern, bool saving, std::function<void (const juce::File&)> whenChosen,
+                 bool multiple = false)
     {
         const auto startIn = controller.getFile() != juce::File() ? controller.getFile().getParentDirectory()
                                                                   : juce::File::getSpecialLocation (juce::File::userHomeDirectory);
@@ -681,7 +688,7 @@ private:
         int mode = saving ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
                           : juce::FileBrowserComponent::openMode;
 
-        if (title == "Add audio")
+        if (multiple)
             mode |= juce::FileBrowserComponent::canSelectMultipleItems;
 
         chooser->launchAsync (flags | mode, [use = std::move (whenChosen)] (const juce::FileChooser& finished)

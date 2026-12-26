@@ -1,15 +1,26 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include <filesystem>
 
 namespace dawbox
 {
+
+// The public command and the keg's bin entry can both be links. JUCE
+// follows just one level on Linux, and macOS may keep the original argv[0].
+inline juce::File executableFile()
+{
+    const auto file = juce::File::getSpecialLocation (juce::File::currentExecutableFile);
+    std::error_code error;
+    const auto path = std::filesystem::canonical (file.getFullPathName().toStdString(), error);
+    return error ? file : juce::File (path.string());
+}
 
 // Homebrew owns the entire keg, including its disposable plugin copies.
 // The marker holds the stable opt path so scenarios survive an upgrade.
 inline juce::File brewFolder()
 {
-    auto directory = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getParentDirectory();
+    auto directory = executableFile().getParentDirectory();
 
    #if JUCE_MAC
     if (directory.getFileName() == "MacOS")

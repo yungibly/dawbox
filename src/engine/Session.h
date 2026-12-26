@@ -52,6 +52,7 @@ private:
     {
         Audio audio;
         juce::Time modified;
+        juce::StringArray warnings;
     };
 
     std::map<juce::String, Entry> entries;

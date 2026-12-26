@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <sys/xattr.h>
+#include <unistd.h>
 
 namespace dawbox
 {

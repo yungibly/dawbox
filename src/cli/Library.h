@@ -1,5 +1,6 @@
 #pragma once
 
+#include <engine/PrivateFolder.h>
 #include <engine/PluginFolder.h>
 #include <engine/Scenario.h>
 
@@ -12,8 +13,7 @@ namespace dawbox
 // hide the results for the rest of the folder.
 inline juce::var checkInstalledPlugin (const juce::File& path)
 {
-    using juce::File;
-    const auto executable = File::getSpecialLocation (File::currentExecutableFile);
+    const auto executable = executableFile();
     juce::ChildProcess child;
 
     if (! child.start (juce::StringArray { executable.getFullPathName(), "--json", "params", path.getFullPathName() },

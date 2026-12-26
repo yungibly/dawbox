@@ -46,6 +46,7 @@ function pressed(node, on) {
 let state = null;
 let strips = [];
 let masterStrip = null;
+let activeTrack = null;
 const quietest = -60;
 const gainText = (gain) => gain <= -120 ? 'Off' : `${gain > 0 ? '+' : ''}${gain.toFixed(1)} dB`;
 const panText = (pan) => Math.abs(pan) < 0.005 ? 'C' : `${pan < 0 ? 'L' : 'R'}${Math.round(Math.abs(pan) * 100)}`;
@@ -174,8 +175,8 @@ function buildStrip(index) {
     title.prepend(el('span', { className: 'number', textContent: String(index + 1).padStart(2, '0') }));
     name.title = 'Double-click to rename';
     name.addEventListener('dblclick', () => rename(name, index));
-    mute = button('mute', 'Mute', () => send('setMute', { track: index, on: !trackFor(index).mute }), 'M');
-    solo = button('solo', 'Solo', () => send('setSolo', { track: index, on: !trackFor(index).solo }), 'S');
+    mute = button('mute', 'Mute (M)', () => send('setMute', { track: index, on: !trackFor(index).mute }), 'M');
+    solo = button('solo', 'Solo (S)', () => send('setSolo', { track: index, on: !trackFor(index).solo }), 'S');
     title.append(mute, solo, button('icon', 'Track actions', (node) => openMenu(node, [
       menuItem('Rename track', '', () => rename(name, index)),
       el('hr'),
@@ -304,7 +305,23 @@ function clipNode(clip, index, place) {
 
 function drawLane(lane, track, index) {
   lane.replaceChildren();
-  track.clips.forEach((clip, place) => lane.append(clipNode(clip, index, place)));
+  // Simultaneous clips on one track share the space vertically. Keep each
+  // note clip reachable, including clips under an indefinite audio loop.
+  const ends = [];
+  const clips = track.clips.map((clip, place) => ({ clip, node: clipNode(clip, index, place) }));
+  for (const item of clips.sort((a, b) => a.clip.at - b.clip.at)) {
+    const free = ends.findIndex((end) => end <= item.clip.at + 1e-9);
+    item.row = free < 0 ? ends.length : free;
+    ends[item.row] = item.clip.length === null ? state.length : item.clip.at + item.clip.length;
+  }
+  lane.style.minHeight = ends.length > 1 ? ends.length * 53 + 'px' : '';
+  for (const { node, row } of clips) {
+    if (ends.length > 1) {
+      node.style.top = `calc(${row * 100 / ends.length}% + 3px)`;
+      node.style.bottom = `calc(${(ends.length - row - 1) * 100 / ends.length}% + 3px)`;
+    }
+    lane.append(node);
+  }
   if (!track.clips.length && track.plugins.some((plugin) => plugin.takesMidi))
     lane.append(button('add-notes', 'Add notes', () => send('addNotes', { track: index }), '+ Add notes'));
 }
@@ -319,6 +336,8 @@ function buildRows() {
     drawLane(lane, track, index);
     strip.lane = lane;
     const row = el('div', { className: 'row track' }, strip.node, lane);
+    row.dataset.track = index;
+    row.classList.toggle('active', activeTrack === index);
     row.setAttribute('role', 'group');
     row.setAttribute('aria-labelledby', 'track-' + index);
     tracks.append(row);
@@ -334,7 +353,7 @@ function buildRows() {
 }
 
 function drawRuler() {
-  if (!state || $('content').hidden) return;
+  if (!state || $('content').hidden || !$('ruler').clientWidth) return;
   const bars = state.length / state.beatsPerBar;
   const spacing = $('ruler').clientWidth / bars;
   const every = Math.max(1, Math.ceil(36 / spacing));
@@ -398,7 +417,10 @@ function onState(latest) {
   const rebuild = !previous || previous.file !== state.file || previous.tracks.length !== state.tracks.length
     || !sameChain(previous.master.plugins, state.master.plugins)
     || state.tracks.some((track, i) => !sameChain(previous.tracks[i].plugins, track.plugins));
-  if (rebuild) buildRows();
+  if (rebuild) {
+    if (!previous || previous.file !== state.file || previous.tracks.length > state.tracks.length) activeTrack = null;
+    buildRows();
+  }
 
   const soloing = state.tracks.some((track) => track.solo);
   state.tracks.forEach((track, index) => {
@@ -414,6 +436,9 @@ function onState(latest) {
   }
   drawLoop(state.loop);
   updateNotesEditor(previous || latest);
+  if (rebuild && editing) markOpenClip();
+  if (previous && previous.file === state.file && previous.tracks.length < state.tracks.length)
+    $('tracks').lastElementChild.scrollIntoView({ block: 'nearest' });
   if (menuRefresh && JSON.stringify(state.available) !== JSON.stringify(previous.available)) menuRefresh();
   showStatus();
 }
@@ -442,10 +467,10 @@ function makeMeter() {
         peak.textContent = db.toFixed(1);
         peak.classList.toggle('over', db > 0);
       }
-      const next = Math.max(quietest, db, level - 1.5);
+      const next = clamp(Math.max(db, level - 1.5), quietest, 6);
       if (level === next) return;
       level = next;
-      mask.style.transform = `translateX(${Math.min(100, ((level - quietest) / (6 - quietest)) * 100)}%)`;
+      mask.style.transform = `translateX(${((level - quietest) / (6 - quietest)) * 100}%)`;
     },
   };
 }
@@ -567,8 +592,9 @@ function openMenu(owner, rows, style = '') {
   menu.hidden = false;
   menu.scrollTop = 0;
   positionMenu();
-  const focus = menu.querySelector('input') || menu.querySelector('button:enabled');
-  if (focus) focus.focus({ preventScroll: true });
+  menu.tabIndex = -1;
+  const focus = menu.querySelector('input') || menu.querySelector('button:enabled') || menu;
+  focus.focus({ preventScroll: true });
   return true;
 }
 
@@ -671,20 +697,37 @@ menu.addEventListener('keydown', (event) => {
   const backwards = event.key === 'ArrowUp' || (event.key === 'Tab' && event.shiftKey);
   if (!backwards && event.key !== 'ArrowDown' && event.key !== 'Tab') return;
   const items = [...menu.querySelectorAll('input, button:enabled')];
+  if (!items.length) {
+    if (event.key === 'Tab') closeMenu();
+    return;
+  }
   const next = items.indexOf(event.target) + (backwards ? -1 : 1);
   items[(next + items.length) % items.length]?.focus();
   event.preventDefault();
 });
 
+function selectTrack(event) {
+  const row = event.target.closest('.track, #master');
+  if (!row) return;
+  $('tracks').children[activeTrack]?.classList.remove('active');
+  activeTrack = row.id === 'master' ? null : Number(row.dataset.track);
+  if (activeTrack !== null) row.classList.add('active');
+}
+
+document.addEventListener('focusin', selectTrack);
 document.addEventListener('pointerdown', (event) => {
   if (!menu.contains(event.target) && !menuOwner?.contains(event.target)) closeMenu();
+  selectTrack(event);
 });
 
 window.addEventListener('resize', () => {
   drawRuler();
   if (menuOwner) positionMenu();
 });
-$('session').addEventListener('scroll', closeMenu);
+$('session').addEventListener('scroll', () => {
+  // Only the rows move. The library, header, ruler and master stay put.
+  if ($('tracks').contains(menuOwner)) closeMenu();
+});
 
 //==============================================================================
 // File actions and transport.
@@ -706,7 +749,7 @@ $('help').addEventListener('click', () => {
   const shortcuts = [
     ['Play / stop', 'Space'], ['Back to start', 'Home'], ['Loop on / off', 'L'], ['Plugin library', 'P'],
     ['Set loop', 'Drag ruler'], ['Loop an audio clip', 'Click clip'], ['Reset a fader', 'Double-click'],
-    ['Set gain or pan', 'Click value'], ['Bypass a plugin', 'Power button'], ['Reset peak hold', 'Click peak'],
+    ['Mute / solo active track', 'M / S'], ['Set gain or pan', 'Click value'], ['Bypass a plugin', 'Power button'], ['Reset peak hold', 'Click peak'],
     ['Move selected notes', 'Arrows'], ['Transpose an octave', 'Shift + ↑ / ↓'],
     ['Zoom piano roll', shortcut + 'scroll'], ['Undo note edit', shortcut + 'Z'], ['Close', 'Esc'],
   ];
@@ -797,6 +840,9 @@ window.addEventListener('keydown', (event) => {
     if (file[2] !== 'reload' || state.file) send(file[2]);
   } else if (menuOwner) {
     return;
+  } else if (!command && (key === 'm' || key === 's')) {
+    if (activeTrack === null) showStatus('Choose a track first.', 'notice');
+    else if (!event.repeat) strips[activeTrack].node.querySelector(key === 'm' ? '.mute' : '.solo').click();
   } else if (!command && key === 'p') {
     $('library').click();
   } else if (!command && key === 'l') {

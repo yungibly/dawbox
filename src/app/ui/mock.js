@@ -269,8 +269,12 @@ if (typeof window.__JUCE__ === 'undefined') {
   // The transport and the meters, thirty times a second like the real thing.
   setInterval(() => {
     if (playing) {
+      // Seeking to the end or beyond it plays straight through. Only a
+      // transport that crosses the end of the loop wraps around.
+      const { on, start, end } = state.loop;
+      const wraps = on && beat < end;
       beat += (state.tempo / 60) * (1 / 30);
-      if (state.loop.on && beat >= state.loop.end) beat = state.loop.start + (beat - state.loop.end);
+      if (wraps && beat >= end) beat = start + (beat - end) % (end - start);
     }
 
     const soloing = state.tracks.some((track) => track.solo);

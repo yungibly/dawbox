@@ -269,8 +269,8 @@ function drawLines() {
   // The finest lines that don't crowd: the grid's if they fit, or beats, or bars.
   const sizes = [grid[1](), 1, bar].filter((size) => size > 0).sort((a, b) => a - b);
   // Keep the grid bounded for long scenarios and very high zoom levels.
-  const step = Math.max(sizes.find((size) => size * beatWidth >= 5) || bar * Math.ceil(5 / (bar * beatWidth)),
-    bar * Math.floor(state.length / bar / 2048));
+  const size = sizes.find((candidate) => candidate * beatWidth >= 5) || bar * Math.ceil(5 / (bar * beatWidth));
+  const step = size * Math.max(1, Math.ceil(state.length / size / 4096));
   const lines = [];
   const numbers = [];
 

@@ -610,6 +610,8 @@ input[type="range"]:active::-webkit-slider-thumb { background: var(--accent); }
   padding: 5px 10px;
   margin: 0;
 }
+#master .plugins::-webkit-scrollbar { width: 6px; }
+#master .plugins::-webkit-scrollbar-thumb { background: #646b75; border-radius: 3px; }
 #info {
   display: flex;
   align-items: center;

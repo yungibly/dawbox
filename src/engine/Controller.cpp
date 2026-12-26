@@ -38,6 +38,7 @@
 //   { "do": "setNotes", "track": 0, "clip": 0, "notes": [ ... ] }
 //                                                  the notes that clip has from now on, all of them, written as a scenario
 //                                                  writes them; none is allowed, though such a clip is not saved
+//                                                  an optional revision is echoed as noteRevision in the state
 //   { "do": "undo", "track": 0, "clip": 0 }        takes back the last setNotes on that clip, if there is one to take back
 //   { "do": "redo", "track": 0, "clip": 0 }        and does it again
 //   { "do": "holdKey", "track": 0, "note": 60, "velocity": 100 }
@@ -58,6 +59,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <tuple>
 
 namespace dawbox
@@ -354,6 +356,9 @@ void Controller::replaceSession (const Scenario& next, std::optional<double> sta
         std::erase_if (waveforms, [] (const auto& item) { return item.first.expired(); });
     } };
 
+    // If a build lands while the new session is loading, the next poll
+    // must still notice it. The session may have copied the earlier build.
+    auto startingStamps = stampsOnDisk (next);
     juce::StringArray freshWarnings;
     auto fresh = std::make_unique<Session> (next, sessionOptions, cache, freshWarnings);
     fresh->setPlaying (keepPlaying);
@@ -373,20 +378,20 @@ void Controller::replaceSession (const Scenario& next, std::optional<double> sta
 
     document = next;
     warnings = freshWarnings;
-    observedStamps = loadedStamps = stampsOnDisk();
+    observedStamps = loadedStamps = std::move (startingStamps);
     settlingStamps.clear();
     reportedStamps.clear();
 }
 
-juce::StringArray Controller::stampsOnDisk() const
+juce::StringArray Controller::stampsOnDisk (const Scenario& scenario)
 {
     juce::StringArray stamps;
 
-    for (const auto& track : document.tracks)
+    for (const auto& track : scenario.tracks)
         for (const auto& slot : track.plugins)
             stamps.add (buildStampOf (slot.path));
 
-    for (const auto& slot : document.master.plugins)
+    for (const auto& slot : scenario.master.plugins)
         stamps.add (buildStampOf (slot.path));
 
     return stamps;
@@ -394,7 +399,7 @@ juce::StringArray Controller::stampsOnDisk() const
 
 bool Controller::havePluginsChangedOnDisk (bool* statusChanged)
 {
-    const auto now = stampsOnDisk();
+    const auto now = stampsOnDisk (document);
 
     if (statusChanged != nullptr)
         *statusChanged = now != observedStamps;
@@ -628,7 +633,7 @@ void Controller::handle (const juce::var& command)
     }
     else if (what == "refreshPlugins")
     {
-        observedStamps = stampsOnDisk();
+        observedStamps = stampsOnDisk (document);
         inventory.reset();
     }
     else if (what == "renameTrack")
@@ -815,6 +820,11 @@ void Controller::handle (const juce::var& command)
 
         auto changed = current;
         changed.readNotes (command["notes"], "notes");
+
+        // An edit may return to the original notes. Acknowledge even that
+        // case, without creating undo history or marking the document dirty.
+        if (command.hasProperty ("revision"))
+            noteRevision = static_cast<int> (numberOf (command, "revision", 1, std::numeric_limits<int>::max()));
 
         if (changed.notes == current.notes)
             return;
@@ -1100,6 +1110,7 @@ juce::var Controller::getState() const
     state->setProperty ("file", file.getFullPathName());
     state->setProperty ("name", file == juce::File() ? juce::String ("Untitled") : file.getFileNameWithoutExtension());
     state->setProperty ("unsaved", hasUnsavedChanges());
+    state->setProperty ("noteRevision", noteRevision);
     state->setProperty ("sampleRate", options.sampleRate);
     state->setProperty ("tempo", document.tempo);
     state->setProperty ("timeSignature", pair (document.numerator, document.denominator));

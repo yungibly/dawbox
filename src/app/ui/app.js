@@ -430,6 +430,7 @@ function sameClips(left, right) {
 
 function onState(latest) {
   const previous = state;
+  if (previous && latest.noteRevision < previous.noteRevision) return;
   state = latest;
   if (state.name !== previous?.name || state.unsaved !== previous?.unsaved || state.file !== previous?.file) {
     document.title = `dawbox: ${state.name}`;

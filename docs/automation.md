@@ -62,8 +62,11 @@ dawbox --json test effect.json --reference before.wav
 dawbox --json test effect.json --reference before.wav --tolerance-db -100
 ```
 
-The first command requires exact equality for every sample. The second
-allows an absolute difference up to 0.00001 full scale on either channel.
+The first command requires exact equality for every decoded 32-bit float
+sample. Use a Dawbox render as the reference for float precision. When
+reading 32-bit integer PCM, the conversion to float can round away changes
+in the lowest bits. The second command allows an absolute difference up to
+0.00001 full scale on either channel.
 Use the second only if a small difference is intentional. Check that the
 plugin itself is deterministic before relying on an exact comparison.
 

@@ -66,6 +66,7 @@ if (typeof window.__JUCE__ === 'undefined') {
     file: '/Users/me/scenarios/four-bars.json',
     name: 'four-bars',
     unsaved: false,
+    noteRevision: 0,
     sampleRate: 48000,
     tempo: 120,
     timeSignature: [4, 4],
@@ -213,6 +214,7 @@ if (typeof window.__JUCE__ === 'undefined') {
 
     setNotes(command) {
       const history = historyOf(command);
+      if (command.revision !== undefined) state.noteRevision = command.revision;
       const before = trackFor(command).clips[command.clip].notes;
       if (JSON.stringify(before) === JSON.stringify(command.notes)) return;
 

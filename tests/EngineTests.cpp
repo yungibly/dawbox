@@ -2315,11 +2315,13 @@ public:
                 controller.handle (command (R"({ "do": ")" + what + R"(", "track": )" + juce::String (track) + R"(, "clip": )" + juce::String (clip) + " }"));
             };
 
-            set (1, 0, 60);
+            controller.handle (command (R"({ "do": "setNotes", "track": 1, "clip": 0, "notes": [ { "note": 60 } ], "revision": 6 })"));
+            expectEquals (static_cast<int> (controller.getState()["noteRevision"]), 6, "acknowledge even an unchanged clip");
             step ("undo", 1, 0);
             expect (! controller.hasUnsavedChanges(), "the same notes again are no change, and there is nothing to take back");
 
-            set (1, 0, 61);
+            controller.handle (command (R"({ "do": "setNotes", "track": 1, "clip": 0, "notes": [ { "note": 61 } ], "revision": 7 })"));
+            expectEquals (static_cast<int> (controller.getState()["noteRevision"]), 7, "the latest edit is acknowledged");
             set (1, 1, 71);
             set (1, 0, 62);
             step ("undo", 1, 0);
@@ -2437,6 +2439,32 @@ public:
             expectSamples (played, 0, 0, 1024, [&] (int k) { return 0.25f * noise.getSample (0, 2048 + k); }, 1.0e-7f, "with its state, at the same place");
             expect (! controller.havePluginsChangedOnDisk(), "and there is nothing more to reload");
             expect (status().isEmpty(), "the warning clears once the new build is running");
+        }
+
+        beginTest ("Live: a build arriving during session construction is still noticed");
+        {
+            const auto installed = folder.getChildFile ("during-load/Probe.vst3");
+            dawbox::copyBundle (juce::File (DAWBOX_PROBE_A), installed);
+            dawbox::Controller controller;
+            // The new session has copied build 1 but has yet to go live.
+            {
+                controller.onPluginsWillChange = [&]
+                {
+                    expect (installed.deleteRecursively());
+                    dawbox::copyBundle (juce::File (DAWBOX_PROBE_B), installed);
+                };
+                const juce::ScopeGuard clearCallback { [&] { controller.onPluginsWillChange = nullptr; } };
+                controller.handle (opening ("during-load.json", R"({ "tracks": [ { "plugins": [
+                    { "path": "during-load/Probe.vst3", "params": { "report": "build" } } ] } ] })"));
+            }
+            controller.handle (command (R"({ "do": "play" })"));
+            expectSamples (pump (controller, 512), 1, 0, 512, [] (int) { return 1.0f; }, 0, "still running build 1");
+            bool update = false;
+            expect (! controller.havePluginsChangedOnDisk (&update) && update, "a newer build is on disk");
+            expect (controller.havePluginsChangedOnDisk(), "reload after the change settles");
+            controller.handle (command (R"({ "do": "reloadPlugins" })"));
+            expectSamples (pump (controller, 512), 1, 0, 512, [] (int) { return 2.0f; }, 0, "picked up build 2");
+            expect (! controller.havePluginsChangedOnDisk(), "now up to date");
         }
     }
 

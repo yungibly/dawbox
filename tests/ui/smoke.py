@@ -184,6 +184,36 @@ def exercise(page):
     page.click("#addInstrument")
     press("Enter")
     expect("state.tracks.length === 1 && state.tracks[0].clips[0].notes.length === 1")
+
+    # Type two notes before the first reply and a third between replies.
+    # Defer only the mock's setNotes calls. Its normal holdKey snapshots
+    # also arrive while edits are pending, just as on a slow desktop.
+    first(".clip.notes").click()
+    page.evaluate("""() => {
+        const sendNow = backend.emitEvent;
+        const queue = [];
+        backend.emitEvent = (event, command) => {
+            if (command.do === 'setNotes') queue.push(JSON.parse(JSON.stringify(command)));
+            else sendNow(event, command);
+        };
+        window.deliverNote = () => sendNow('command', queue.shift());
+        window.endDelay = () => { backend.emitEvent = sendNow; };
+        addNote({note: 61, at: 0});
+        addNote({note: 62, at: 0});
+        deliverNote();
+    }""")
+    expect("openClip().notes.length === 2")
+    page.evaluate("""() => {
+        addNote({note: 63, at: 0});
+        deliverNote();
+        deliverNote();
+        endDelay();
+    }""")
+    expect("openClip().notes.at(-1).note === 63")
+    assert page.evaluate("openClip().notes.map(n => n.note)") == [60, 61, 62, 63]
+    assert page.evaluate("!editing.pending && sameNotes(editing.notes, openClip().notes)")
+    page.click("#notes-close")
+
     page.click("#addAudio")
     expect("state.tracks.length === 2")
     # A looping audio source and a simultaneous note clip both stay reachable.

@@ -790,8 +790,21 @@ $('file').addEventListener('click', () => {
     return item;
   });
   if (!$('renderRange').hidden) rows.push(el('hr'), ...renderOptions());
+  rows.push(el('hr'), menuItem('About Dawbox', 'AGPLv3', showAbout));
   openMenu($('file'), rows);
 });
+
+function showAbout() {
+  const version = native ? window.__JUCE__.initialisationData.version[0] : 'preview';
+  openMenu($('file'), [
+    el('strong', { textContent: 'Dawbox ' + version }),
+    el('p', { textContent: '© 2026 Dawbox contributors' }),
+    el('p', { textContent: 'You may modify and redistribute Dawbox under the GNU AGPL version 3. Dawbox comes without warranty.' }),
+    el('hr'),
+    menuItem('Read the licence', '↗', () => backend.emitEvent('licence', {})),
+    menuItem('Source and release notes', '↗', () => backend.emitEvent('release', {})),
+  ], 'help');
+}
 
 $('help').addEventListener('click', () => {
   const shortcuts = [

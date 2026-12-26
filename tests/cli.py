@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory(prefix="dawbox cli ") as directory:
     root = Path(directory).resolve()
     assert run("--version")["version"]
     assert "test" in run("--help")["usage"]
+    assert "GNU AGPL version 3" in run("--help")["usage"]
     assert run("unknown", status=1)["command"] == "unknown"
     assert "missing" in run("validate", "missing.json", machine=False, status=1)
     assert "tracks[0].pan" in run("validate", "-", source={"tracks": [{"pan": 2}]}, status=1)["error"]

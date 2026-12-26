@@ -17,8 +17,8 @@ test ! -e "$tap"
 mkdir -p "$tap/Formula"
 git -C "$tap" init -q
 
-# Use the previous version number to exercise an upgrade with a live library.
-python3 packaging/formula.py dist 0.0.1 --local > "$formula"
+# Exercise Homebrew's candidate-to-stable upgrade with a populated library.
+python3 packaging/formula.py dist "${version}-rc1" --local > "$formula"
 brew install "$name"
 export PATH="$(brew --prefix)/bin:$PATH"
 library=$(dawbox --json plugins | python3 -c 'import json, sys; print(json.load(sys.stdin)["folder"])')
@@ -28,6 +28,9 @@ test -d "$library/candidate/Probe.vst3"
 
 python3 packaging/formula.py dist "$version" --local > "$formula"
 brew upgrade "$name"
+test "$(brew list --versions dawbox | awk '{print $NF}')" = "$version"
+cmp LICENSE "$(brew --prefix dawbox)/share/doc/dawbox/LICENSE"
+test -s "$(brew --prefix dawbox)/share/doc/dawbox/docs/THIRD-PARTY.txt"
 brew test "$name"
 "$tool" --json plugins --check | python3 -c '
 import json, sys

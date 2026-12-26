@@ -24,10 +24,11 @@ case "$(uname -s)" in
 esac
 
 mkdir -p "$output/docs"
-cp README.md "$output/"
-cp docs/automation.md docs/plugins.md "$output/docs/"
+cp README.md LICENSE "$output/"
+cp docs/automation.md docs/plugins.md docs/releasing.md "$output/docs/"
 cp external/JUCE/LICENSE.md "$output/docs/JUCE.md"
-if [[ -f LICENSE ]]; then cp LICENSE "$output/"; fi
+cp external/JUCE/JUCE.spdx.json "$output/docs/"
+python3 packaging/notices.py > "$output/docs/THIRD-PARTY.txt"
 
 if [[ ${2:-} == --stage-only ]]; then exit 0; fi
 COPYFILE_DISABLE=1 tar -C dist -czf "$output.tar.gz" "dawbox-$target"

@@ -223,6 +223,16 @@ public:
                 .withNativeIntegrationEnabled()
                 .withKeepPageLoadedWhenBrowserIsHidden()
                 .withResourceProvider ([] (const auto& path) { return pageResource (path); })
+                .withInitialisationData ("version", getApplicationVersion())
+                .withEventListener ("licence", [] (const juce::var&)
+                {
+                    juce::URL ("https://www.gnu.org/licenses/agpl-3.0.html").launchInDefaultBrowser();
+                })
+                .withEventListener ("release", [] (const juce::var&)
+                {
+                    juce::URL ("https://github.com/yungibly/dawbox/releases/tag/v" JUCE_APPLICATION_VERSION_STRING)
+                        .launchInDefaultBrowser();
+                })
                 .withEventListener ("command", [this] (const juce::var& fromPage) { run (fromPage); })
                 .withEventListener ("ready", [this] (const juce::var&) { pageIsReady(); })
                 .withEventListener ("log", [] (const juce::var& message) { std::cerr << "[page] " << message.toString() << std::endl; }));

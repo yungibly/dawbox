@@ -19,34 +19,33 @@ bash packaging/test-brew.sh build/release
 
 On headless Linux, prefix the CTest command with `xvfb-run -a`. The Homebrew
 check uses a temporary test tap and refuses to replace an existing Dawbox.
-It installs a local archive and a labelled VST3, upgrades the package, checks
+It installs a local archive as a release candidate and adds a labelled VST3.
+It upgrades to the stable version using the same archive, checks
 that the build is still loadable and removable, opens the window silently,
 then uninstalls. The original VST3 stays in the build tree.
 
-## Source installs
-
-Until the project has approved binary distribution terms the tap can point
-directly at the two existing public source archives. Use a tested commit
-that has already been pushed. From that checkout run
-`python3 packaging/formula.py dist 0.2.0 --source > ../homebrew-tap/Formula/dawbox.rb`.
-Review the pinned revisions and checksums in the tap PR. Homebrew builds
-only the tool and window locally, using the same package layout. The
-formula version is `0.2.0-rc1` so a later binary release upgrades normally.
-
 ## Publish binaries
 
-1. Set the project version in `CMakeLists.txt`. Include the project's approved
-   distribution terms in `LICENSE` and check the JUCE and bundled dependency
-   notices. Keep `BREW_TAP_TOKEN` in the Dawbox repository's Actions secrets,
+1. Set the project version in `CMakeLists.txt`. When updating JUCE, check the
+   dependency inventory and `packaging/notices.py`. Keep `BREW_TAP_TOKEN`
+   in the Dawbox repository's Actions secrets,
    with contents write access limited to `yungibly/homebrew-tap`.
 2. Merge the tested changes into `main`. Push a tag named `v` followed by
    that exact version on the merged commit. A manual workflow run rehearses
    the builds and installs without publishing.
-3. Check the release and final live install in Actions. Only a tag push can
+3. Check the release and all four live installs in Actions. Only a tag push can
    publish. The workflow verifies the version and main ancestry, creates a
    GitHub release with all four archives, SHA-256 sums and a source archive
    including the exact JUCE submodule, then updates just `Formula/dawbox.rb`.
    If the tap update fails, correct its permission and rerun the failed jobs.
+4. Each fresh runner installs from the public tap. It checks the URL for
+   its architecture, version and licence, compares a render with its
+   reference, opens the window without starting playback and uninstalls.
+   The Mac runners also verify both code signatures.
+
+To check a release by hand, download all five archives and `SHA256SUMS` from
+the same release, then run `shasum -a 256 -c SHA256SUMS`. The full source
+asset is **dawbox-source.tar.gz**. GitHub’s automatic source links omit JUCE.
 
 ## Installed layout
 

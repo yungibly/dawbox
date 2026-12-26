@@ -27,6 +27,11 @@ def exercise(page):
 
     expect("window.dawboxSelfTest?.().tracks === 4")
     assert page.locator(".clip canvas").count() == 5
+    page.click("#file")
+    page.get_by_role("button", name="About Dawbox").click()
+    assert "GNU AGPL version 3" in page.inner_text("#menu")
+    assert page.get_by_role("button", name="Source and release notes").is_visible()
+    press("Escape")
 
     for width, height in [(760, 360), (900, 450), (1440, 900), (1120, 640)]:
         page.set_viewport_size({"width": width, "height": height})

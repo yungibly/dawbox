@@ -876,6 +876,7 @@ window.dawboxSelfTest = () => ({
 /** For DAWBOX_SELFTEST=notes: opens the first clip of notes and adds one at its
     start, above all the others, as clicking there would. */
 window.dawboxSelfTestAddNote = () => {
+  if (!state) return requestAnimationFrame(window.dawboxSelfTestAddNote);
   document.querySelector('.clip.notes').click();
   addNote({ at: 0, note: Math.max(59, ...editing.notes.map(({ note }) => note)) + 1 });
 };

@@ -762,9 +762,12 @@ private:
         nobody looking at it. */
     void reportWhatThePageDrew (int retries = 30)
     {
-        // Allow slow runners to deliver both build checks and reopen the
-        // editor. The assertion below must still see exactly one reload.
-        if (environment ("DAWBOX_SELFTEST") == "reload" && reloads == 0 && ! selfTestFailed && retries > 0)
+        // Native integration is asynchronous. Wait for the single command
+        // to reach the host on slow desktops, without repeating the edit.
+        const auto mode = environment ("DAWBOX_SELFTEST");
+        const auto waiting = (mode == "reload" && reloads == 0)
+                          || (mode == "notes" && countNotes() == notesBefore);
+        if (waiting && ! selfTestFailed && retries > 0)
         {
             juce::Timer::callAfterDelay (400, [this, retries] { reportWhatThePageDrew (retries - 1); });
             return;

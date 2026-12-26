@@ -115,7 +115,8 @@ Press **P** or open **Plugins** to find builds by name or label, see which
 ones are in use and add or remove a private copy. The [library guide](docs/plugins.md)
 covers side-by-side builds, health checks and safe replacement.
 
-In a source build the folder is `~/Library/Application Support/dawbox/Plugins`
+Homebrew installs use `$(brew --prefix)/opt/dawbox/libexec/Plugins`.
+In a manual build the folder is `~/Library/Application Support/dawbox/Plugins`
 on macOS and `~/.config/dawbox/Plugins` on Linux. Set `DAWBOX_PLUGINS` to
 choose another private folder. Check the exact location with `dawbox plugins`.
 
@@ -125,7 +126,8 @@ choose another private folder. Check the exact location with `dawbox plugins`.
 window loads it from a copy, a new one for every build, which is how it can
 switch to a rebuilt plugin without being restarted. The tests do the same.
 
-Source builds keep copies in dawbox's temporary folder on the Mac. On Linux they are
+Homebrew builds discard these temporary copies on exit. Manual builds keep
+copies in dawbox's temporary folder on the Mac. On Linux they are
 in `~/.cache/dawbox/loaded` (or `$XDG_CACHE_HOME/dawbox/loaded`, if that is
 set), which is on disk: `/tmp` there is often kept in memory, and is small.
 The environment variable `DAWBOX_LOADED` moves the folder, which the tests

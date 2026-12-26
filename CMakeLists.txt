@@ -29,6 +29,7 @@ if(NOT EXISTS "${CMAKE_SOURCE_DIR}/external/JUCE/CMakeLists.txt")
 endif()
 
 add_subdirectory(external/JUCE EXCLUDE_FROM_ALL)
+include(cmake/PrivateWebView.cmake)
 
 #===============================================================================
 # The engine: everything that plays a scenario. A static library so the command

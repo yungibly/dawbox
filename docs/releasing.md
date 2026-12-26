@@ -64,6 +64,7 @@ runs without an audio device, GUI libraries or a display.
 temporary hot-reload builds live inside the Homebrew keg on both platforms.
 A normal upgrade moves the library directory intact to preserve ownership
 receipts, and saved scenarios point through Homebrew's stable opt path.
+The embedded page uses a nonpersistent WebKit data store on both platforms.
 Uninstall removes the keg and command. Keep your originals, saved scenarios
 and renders outside the keg. For a persistent library set `DAWBOX_PLUGINS`
 to your own directory. Explicit paths, separate source installs and their

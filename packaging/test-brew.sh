@@ -43,7 +43,10 @@ Path("dist/installed.json").write_text(json.dumps({"tracks":[{"plugins":[{"path"
 PY
 export DAWBOX_SELFTEST=1
 if [[ "$(uname -s)" == Linux ]]; then
+  profile=$(mktemp -d "$PWD/dist/profile.XXXXXX")
+  export XDG_CACHE_HOME="$profile/cache" XDG_DATA_HOME="$profile/share" XDG_CONFIG_HOME="$profile/config"
   xvfb-run -a dawbox gui dist/installed.json > dist/gui.log
+  test -z "$(find "$profile" -iname '*dawbox*' -print -quit)"
 else
   dawbox gui dist/installed.json > dist/gui.log
 fi

@@ -10,7 +10,12 @@ namespace dawbox
 // follows just one level on Linux, and macOS may keep the original argv[0].
 inline juce::File executableFile()
 {
+   #if JUCE_LINUX
+    // /proc/self/exe also resolves a bare argv[0] found through PATH.
+    const auto file = juce::File::getSpecialLocation (juce::File::hostApplicationPath);
+   #else
     const auto file = juce::File::getSpecialLocation (juce::File::currentExecutableFile);
+   #endif
     std::error_code error;
     const auto path = std::filesystem::canonical (file.getFullPathName().toStdString(), error);
     return error ? file : juce::File (path.string());

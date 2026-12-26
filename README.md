@@ -12,10 +12,13 @@ can resolve to a different, system-registered copy.
 
 ## Get started
 
-With the [source build](#setting-up-on-a-new-machine), replace `dawbox` below
-with `build/release/dawbox`.
+The [Homebrew formula](docs/releasing.md) builds the window and CLI from
+pinned source. Install Xcode on macOS or the [Linux development packages](#setting-up-on-a-new-machine)
+first. The initial build takes several minutes. For a manual build, replace
+`dawbox` below with `build/release/dawbox`.
 
 ```sh
+brew install yungibly/tap/dawbox
 dawbox gui
 dawbox gui session.json
 ```
@@ -23,6 +26,11 @@ dawbox gui session.json
 Choose **Add audio**, select a loop, then use **+ Plugin** on the track to pick
 a VST3. For an instrument, **Add instrument** creates a track with a held C3.
 Space starts and stops playback. Click the scenario name to save.
+
+**To remove Dawbox**, quit the app and run `brew uninstall dawbox`. This
+also removes the private plugin copies inside the installation. Keep your
+originals, saved scenarios and renders elsewhere. A library you explicitly
+choose with `DAWBOX_PLUGINS` survives an uninstall.
 
 ## Commands
 
@@ -51,9 +59,11 @@ plugins and scenarios. A plugin runs native code.
   looping. Click the ruler to seek, drag across it to set a loop, or click an
   audio clip to loop it. The first audio file sets the initial loop length.
   Set the tempo to match the file. An instrument starts with eight bars.
-- **Compare** tracks with M to mute and S to solo, and click a plugin's power
-  button to bypass it. The dry signal stays time-aligned. Sidechains still
-  hear a muted track. Click a plugin name to open its editor.
+- **Compare** two builds on separate tracks. Shift-click S or press Shift-S
+  on the selected track to listen to just that one. S by itself lets you solo
+  several tracks. M mutes a track. Click a plugin's power button to bypass it
+  with the dry signal time-aligned. Sidechains still hear a muted track.
+  Click a plugin name to open its editor.
 - **Adjust** gain or pan on a track. Double-click a fader to reset it or a
   track name to rename it. Click a meter's held peak to clear it. Click a
   plugin's sidechain control to pick a source.
@@ -61,10 +71,13 @@ plugins and scenarios. A plugin runs native code.
   clips offers **Add notes**. See [Writing notes](#writing-notes).
 - **Save and reopen** from the scenario menu. Each plugin's state goes beside
   the JSON as `<name>-<track>-<slot>.state`. A new loop saves with one pass
-  ready to render. Explicit render lengths are preserved.
+  ready to render. If the saved render differs from the loop, click the
+  range in the status bar and choose **Use loop for render** to match them.
+  The tail stays the same.
 - **Reload** a file an agent edited. Dawbox asks before abandoning unsaved
   changes. When a plugin is rebuilt, the window picks up the new build and
-  restores the editor and settings.
+  restores the editor and settings. **Missing** or **Changed** means the
+  running build differs from the one on disk. Click the badge to retry.
 - **Press P** to search the private library and **?** to see shortcuts. Use
   Command on macOS and Ctrl on Linux for file and editing shortcuts.
 
@@ -102,7 +115,8 @@ Press **P** or open **Plugins** to find builds by name or label, see which
 ones are in use and add or remove a private copy. The [library guide](docs/plugins.md)
 covers side-by-side builds, health checks and safe replacement.
 
-In a source build the folder is `~/Library/Application Support/dawbox/Plugins`
+Homebrew installs use `$(brew --prefix)/opt/dawbox/libexec/Plugins`.
+In a manual build the folder is `~/Library/Application Support/dawbox/Plugins`
 on macOS and `~/.config/dawbox/Plugins` on Linux. Set `DAWBOX_PLUGINS` to
 choose another private folder. Check the exact location with `dawbox plugins`.
 
@@ -112,7 +126,8 @@ choose another private folder. Check the exact location with `dawbox plugins`.
 window loads it from a copy, a new one for every build, which is how it can
 switch to a rebuilt plugin without being restarted. The tests do the same.
 
-Source builds keep copies in dawbox's temporary folder on the Mac. On Linux they are
+Homebrew builds discard these temporary copies on exit. Manual builds keep
+copies in dawbox's temporary folder on the Mac. On Linux they are
 in `~/.cache/dawbox/loaded` (or `$XDG_CACHE_HOME/dawbox/loaded`, if that is
 set), which is on disk: `/tmp` there is often kept in memory, and is small.
 The environment variable `DAWBOX_LOADED` moves the folder, which the tests
@@ -289,7 +304,9 @@ points for each. The beats are the song's, not a clip's.
 
 **Naming a parameter**: use the ID it has in the plugin's source code (`"mix"`),
 which never changes. Its displayed name works too (`"Mix"`).
-`dawbox params <plugin>` lists the names.
+`dawbox params <plugin>` lists the names. Naming the same parameter twice
+within `params` or within `automation` is an error, even through aliases.
+You can set a knob once and automate it. Automation takes precedence.
 
 **Giving a value**: a number is the normalised value, 0 to 1. Text is the value
 as the plugin displays it: `"-3"` for -3 dB, `"80"` for 80 %. The report shows
@@ -431,7 +448,7 @@ On Linux (Ubuntu or Debian) it needs the compiler, the build tools and the
 libraries JUCE is built on:
 
 ```bash
-sudo apt install clang cmake ninja-build libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgl1-mesa-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+sudo apt install build-essential pkg-config clang cmake ninja-build libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
 ```
 
 It is built with clang there, as on the Mac, unless `CXX` names another
@@ -453,6 +470,6 @@ note tests. Run `xvfb-run -a ctest --preset dev` on a headless Linux machine.
 The optional Mac target `cmake --build --preset release --target install-app`
 puts a separate copy in `/Applications`.
 
-JUCE is dual-licensed under AGPLv3, or the commercial
-[JUCE 9 licence](https://juce.com/legal/juce-9-licence/). dawbox is a private
-tool and is not distributed.
+JUCE offers [AGPLv3 and commercial terms](external/JUCE/LICENSE.md).
+The [release workflow](docs/releasing.md) requires a project licence before
+publishing binaries.

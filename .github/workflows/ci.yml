@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +12,12 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  PRESET: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && 'dev' || 'release' }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_ANALYTICS: "1"
 
 jobs:
   native:
@@ -20,12 +26,15 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: true
           persist-credentials: false
+      - name: Verify distribution terms are present before packaging a tag
+        if: github.ref_type == 'tag'
+        run: test -s LICENSE
       - name: Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -42,8 +51,8 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: ~/.cache/ccache
-          key: ${{ matrix.os }}-dev-${{ github.sha }}
-          restore-keys: ${{ matrix.os }}-dev-
+          key: ${{ matrix.os }}-${{ env.PRESET }}-${{ github.sha }}
+          restore-keys: ${{ matrix.os }}-${{ env.PRESET }}-
       - name: Compile the host and test plugins
         run: |
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -51,15 +60,33 @@ jobs:
             ccache --max-size=500M
             export CMAKE_CXX_COMPILER_LAUNCHER=ccache CMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
           fi
-          cmake --preset dev -DDAWBOX_TEST_WINDOW=ON
-          cmake --build --preset dev --parallel 3
+          cmake --preset "$PRESET" -DDAWBOX_TEST_WINDOW=ON
+          cmake --build --preset "$PRESET" --parallel 3
       - name: Test the engine, CLI and native window
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a ctest --preset dev
+            xvfb-run -a ctest --preset "$PRESET"
           else
-            ctest --preset dev
+            ctest --preset "$PRESET"
           fi
+
+      - name: Package, install, upgrade and uninstall
+        if: env.PRESET == 'release'
+        timeout-minutes: 12
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+          fi
+          bash packaging/archive.sh build/release
+          bash packaging/test-brew.sh build/release
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: package-${{ matrix.os }}
+          path: dist/dawbox-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
   page:
     runs-on: ubuntu-24.04
@@ -74,3 +101,67 @@ jobs:
           .venv/bin/playwright install --with-deps chromium webkit
           .venv/bin/python tests/ui/smoke.py
           DAWBOX_BROWSER=webkit .venv/bin/python tests/ui/smoke.py
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [native, page]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Release the tested archives, full source and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/publish.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: formula
+          path: dawbox.rb
+          if-no-files-found: error
+
+  tap:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: formula
+      - uses: actions/checkout@v6
+        with:
+          repository: yungibly/homebrew-tap
+          token: ${{ secrets.BREW_TAP_TOKEN }}
+          path: tap
+      - name: Update only the Dawbox formula
+        run: |
+          cp dawbox.rb tap/Formula/dawbox.rb
+          cd tap
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Formula/dawbox.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "dawbox $GITHUB_REF_NAME"
+          git pull --rebase
+          git push
+
+  verify:
+    needs: tap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install the live release
+        run: |
+          export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+          brew install yungibly/tap/dawbox
+          brew test yungibly/tap/dawbox
+          brew uninstall yungibly/tap/dawbox

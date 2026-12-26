@@ -24,10 +24,11 @@ const grids = [
   ['Off', () => 0],
 ];
 
-// The clip that is open: { track, clip, notes, selected, known, isAhead }.
-// `selected` holds places in `notes`. `known` is the notes the state last had,
-// as text; `isAhead` is whether some have been sent that it hasn't had yet.
+// The clip that is open: { track, clip, notes, selected, known, pending }.
+// `selected` holds places in `notes`. `known` is the last host snapshot.
+// `pending` is the latest revision still waiting for the host.
 let editing = null;
+let lastNoteRevision = 0;
 let drag = null; // what the pointer is doing, from when it goes down
 let grid = grids[1];
 let gridWasChosen = false; // by hand: until then it follows what is in the clip
@@ -90,19 +91,30 @@ function stopHearing() {
 //==============================================================================
 // Opening and closing.
 
+// Avoid serialising every clip to compare notes on each mixer adjustment.
+function sameNotes(left, right) {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; ++i) {
+    const a = left[i], b = right[i];
+    if (a.note !== b.note || a.at !== b.at || a.length !== b.length || a.velocity !== b.velocity) return false;
+  }
+  return true;
+}
+
 /** Takes up the notes the state has, unless they are from before what was sent. */
 function takeUpNotes() {
-  const known = JSON.stringify(openClip().notes);
-  if (editing.isAhead && known === editing.known) return;
+  const known = openClip().notes;
+  if (editing.pending > state.noteRevision) return;
 
-  if (openClip().notes.length !== editing.notes.length) editing.selected.clear();
-  editing.notes = openClip().notes.map(copyOf);
+  if (known.length !== editing.notes.length) editing.selected.clear();
+  editing.notes = known.map(copyOf);
   editing.known = known;
-  editing.isAhead = false;
+  editing.pending = 0;
 }
 
 function openNotes(track, clip) {
-  editing = { track, clip, notes: [], selected: new Set(), known: '', isAhead: false };
+  editing = { track, clip, notes: [], selected: new Set(), known: null, pending: 0 };
   takeUpNotes();
   drag = null;
   shownRange = '';
@@ -128,7 +140,11 @@ function openNotes(track, clip) {
   const middle = (Math.min(...numbers) + Math.max(...numbers)) / 2;
   $('notes').scrollTop = (127.5 - middle) * rowHeight - ($('notes').clientHeight - $('roll-ruler').offsetHeight) / 2;
 
-  const row = $('tracks').children[track];
+  revealEditedTrack();
+}
+
+function revealEditedTrack() {
+  const row = $('tracks').children[editing.track];
   const available = $('session').clientHeight - $('ruler-row').offsetHeight;
   row.scrollIntoView({ block: row.offsetHeight > available ? 'start' : 'nearest' });
 }
@@ -160,11 +176,11 @@ function updateNotesEditor(previous) {
   // Holding a key and dragging a fader can return the same state many times.
   const before = previous.tracks[editing.track]?.clips[editing.clip];
   const clip = openClip();
-  if (previous !== state && !editing.isAhead && before && before.at === clip.at && before.room === clip.room
-      && before.length === clip.length && before.loop === clip.loop && editing.known === JSON.stringify(clip.notes)
+  if (previous !== state && !editing.pending && before && before.at === clip.at && before.room === clip.room
+      && before.length === clip.length && before.loop === clip.loop && sameNotes(editing.known, clip.notes)
       && previous.tracks[editing.track].name === state.tracks[editing.track].name
       && state.length === previous.length && state.beatsPerBar === previous.beatsPerBar
-      && JSON.stringify(state.loop) === JSON.stringify(previous.loop)) return;
+      && state.loop.on === previous.loop.on && state.loop.start === previous.loop.start && state.loop.end === previous.loop.end) return;
 
   takeUpNotes();
   drawNotesEditor();
@@ -173,14 +189,16 @@ function updateNotesEditor(previous) {
 /** When something was refused, it may have been the notes: back to those there are. */
 function forgetSentNotes() {
   if (!editing) return;
-  editing.isAhead = false;
+  editing.pending = 0;
   updateNotesEditor(state);
 }
 
 /** Sends the notes as they are here now. */
 function sendNotes() {
-  editing.isAhead = true;
-  send('setNotes', { track: editing.track, clip: editing.clip, notes: editing.notes });
+  // Replies to earlier edits may arrive between two more keystrokes.
+  lastNoteRevision = Math.max(lastNoteRevision, state.noteRevision) + 1;
+  editing.pending = lastNoteRevision;
+  send('setNotes', { track: editing.track, clip: editing.clip, notes: editing.notes, revision: editing.pending });
 }
 
 function deleteSelected() {
@@ -659,5 +677,9 @@ function setUpNotesEditor() {
 
   for (const [name, listener] of Object.entries(zoomEvents)) $('notes').addEventListener(name, listener, { passive: false });
 
-  window.addEventListener('resize', () => editing && drawLines());
+  window.addEventListener('resize', () => {
+    if (!editing) return;
+    drawLines();
+    revealEditedTrack();
+  });
 }

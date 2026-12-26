@@ -318,6 +318,8 @@ input[type="range"]:active::-webkit-slider-thumb { background: var(--accent); }
 .plugin.bypassed .power, .bypassed .editor { color: var(--dim); }
 .plugin.bypassed .editor { text-decoration: line-through; }
 .plugin .power, .plugin .icon { flex: none; }
+.plugin .disk { flex: none; gap: 3px; color: var(--accent); }
+.plugin .disk.missing { color: var(--danger); }
 .plugin .editor { gap: 4px; padding: 0 1px; }
 .plugin .sidechain { display: block; max-width: 100px; border-left: 1px solid #484d56; color: var(--dim); }
 .sidechain.fed { color: var(--ink, var(--green)); }
@@ -601,7 +603,15 @@ input[type="range"]:active::-webkit-slider-thumb { background: var(--accent); }
 #master .meter { flex: 1; padding: 0 14px; }
 #master .scale { height: 8px; }
 #master .peak { font-size: 11px; width: 40px; }
-#master .plugins { max-width: 46%; max-height: 68px; overflow: auto; padding: 5px 10px; margin: 0; }
+#master .plugins {
+  max-width: min(46%, calc(100% - var(--strip) - 144px));
+  max-height: 68px;
+  overflow: auto;
+  padding: 5px 10px;
+  margin: 0;
+}
+#master .plugins::-webkit-scrollbar { width: 6px; }
+#master .plugins::-webkit-scrollbar-thumb { background: #646b75; border-radius: 3px; }
 #info {
   display: flex;
   align-items: center;
@@ -623,6 +633,7 @@ input[type="range"]:active::-webkit-slider-thumb { background: var(--accent); }
 #status.problem { color: var(--danger); }
 #status.notice { color: var(--green); }
 #status.warning { color: var(--accent); }
+#renderRange { flex: none; height: 19px; padding: 0 4px; color: var(--accent); }
 #help { width: 19px; height: 19px; padding: 0; border: 1px solid #545960; border-radius: 50%; }
 
 /* Menus and the private plugin library ------------------------------------ */
@@ -687,7 +698,7 @@ input[type="range"]:active::-webkit-slider-thumb { background: var(--accent); }
   #name { font-size: 12px; }
   #library svg { display: none; }
 }
-@media (max-width: 745px) {
+@media (max-width: 680px) {
   #bar { flex-wrap: wrap; }
   #project { min-width: 90px; }
   #loop { order: 4; }
@@ -701,4 +712,24 @@ input[type="range"]:active::-webkit-slider-thumb { background: var(--accent); }
   #notes-controls p { display: none; }
   #grid, #edit-actions { margin-top: 5px; }
   #empty .brand { display: none; }
+}
+
+/* Leave a full track, including its plugin controls, above the piano roll.
+   The 222px reserve covers the header, ruler, one track, master and status. */
+@media (max-height: 490px) {
+  #notes { flex-basis: min(44%, calc(100% - 222px)); }
+  .track .strip { padding-block: 3px; }
+  .track .title { height: 21px; }
+  .track .faders, .track .plugins { margin-top: 1px; }
+  .track .meter { height: 13px; }
+  .track .plugin, .track .add-plugin { height: 22px; }
+  #master .plugins { max-height: 38px; padding-block: 7px; row-gap: 14px; scroll-snap-type: y mandatory; }
+  #master .plugins > * { scroll-snap-align: center; }
+}
+@media (max-height: 350px) {
+  #notes-controls { padding-block: 2px; }
+  #notes-controls .title { height: 20px; }
+  #velocity { margin: 0; }
+  #grid, #edit-actions { margin-top: 3px; }
+  #grid button { padding-block: 2px; }
 }

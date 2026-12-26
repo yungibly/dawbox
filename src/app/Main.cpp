@@ -331,6 +331,9 @@ private:
         }
 
         finishInstall();
+        if (pageReady && ! showedEdits && controller.hasUnsavedChanges())
+            sendState();
+
         if (pageReady && ! window->isMinimised() && (metersDirty || decayTicks > 0 || ticks % 6 == 0))
         {
             // Don't send a message to the web view 30 times a second at rest.
@@ -361,8 +364,11 @@ private:
         if (now - lastBuildCheck >= 1000)
         {
             lastBuildCheck = now;
-            if (controller.havePluginsChangedOnDisk())
+            bool changed = false;
+            if (controller.havePluginsChangedOnDisk (&changed))
                 reloadPlugins();
+            else if (changed)
+                sendState();
         }
     }
 
@@ -414,7 +420,8 @@ private:
         const auto state = controller.getState();
         emit ("state", state);
 
-        window->setName ("dawbox: " + state["name"].toString() + (controller.hasUnsavedChanges() ? " (edited)" : ""));
+        showedEdits = static_cast<bool> (state["unsaved"]);
+        window->setName ("dawbox: " + state["name"].toString() + (showedEdits ? " (edited)" : ""));
 
         if (pageReady && problem.isNotEmpty())
             emit ("problem", std::exchange (problem, {}));
@@ -507,6 +514,12 @@ private:
     void run (const juce::var& fromPage, bool mayDiscardChanges = false)
     {
         const auto what = fromPage["do"].toString();
+
+        if (what == "reloadPlugins")
+        {
+            reloadPlugins();
+            return;
+        }
 
         // Opening another session, or reloading this one, throws away what
         // hasn't been saved: ask first.
@@ -729,10 +742,28 @@ private:
 
         choose ("Save the scenario", "*.json", true, [this, next = std::move (afterwards)] (const juce::File& chosen)
         {
-            run (command ("saveAs", { { "path", chosen.withFileExtension ("json").getFullPathName() } }));
+            const auto target = chosen.withFileExtension ("json");
+            const auto save = [this, target, next]
+            {
+                run (command ("saveAs", { { "path", target.getFullPathName() } }));
 
-            if (! controller.hasUnsavedChanges())
-                next();
+                if (! controller.hasUnsavedChanges() && controller.getFile() == target)
+                    next();
+            };
+
+            // The native picker only confirmed the name as entered.
+            if (target == chosen || ! target.exists())
+                return save();
+
+            question = juce::NativeMessageBox::showScopedAsync (
+                juce::MessageBoxOptions()
+                    .withIconType (juce::MessageBoxIconType::WarningIcon)
+                    .withTitle ("Replace " + target.getFileName() + "?")
+                    .withMessage (target.getFullPathName() + " already exists.")
+                    .withButton ("Replace", 1)
+                    .withButton ("Cancel", 0)
+                    .withAssociatedComponent (window.get()),
+                [save] (int answer) { if (answer == 1) save(); });
         });
     }
 
@@ -751,8 +782,13 @@ private:
         if (plugin == nullptr)
             throw dawbox::Failure ("There is no plugin there to open");
 
+        const auto state = controller.getState();
+        const auto& strip = track == -1 ? state["master"] : state["tracks"][track];
+        const auto label = strip["plugins"][slot]["label"].toString();
+        const auto name = track == -1 ? juce::String ("Master") : strip["name"].toString();
+        const auto title = name + " / " + plugin->getName() + (label.isEmpty() ? juce::String() : " [" + label + "]");
         auto& opened = pluginWindows[key];
-        opened = std::make_unique<PluginWindow> (*plugin, plugin->getName(), [this, key] { pluginWindows.erase (key); });
+        opened = std::make_unique<PluginWindow> (*plugin, title, [this, key] { pluginWindows.erase (key); });
         opened->addKeyListener (&spaceBar);
     }
 
@@ -841,6 +877,7 @@ private:
 
     //==========================================================================
     dawbox::Controller controller;
+    bool showedEdits = false;
     juce::AudioDeviceManager devices;
 
     std::atomic<double> deviceRate { 48000.0 };

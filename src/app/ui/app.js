@@ -25,7 +25,7 @@ function el(tag, properties = {}, ...children) {
 function button(className, title, action, ...children) {
   const node = el('button', { className, title }, ...children);
   node.setAttribute('aria-label', title);
-  node.addEventListener('click', () => action(node));
+  node.addEventListener('click', (event) => action(node, event));
   return node;
 }
 
@@ -139,7 +139,9 @@ function pluginList(track, plugins) {
       el('span', { textContent: plugin.name }));
     if (plugin.label) open.append(el('small', { textContent: plugin.label }));
 
-    const chip = el('div', { className: 'plugin' }, power, open);
+    const disk = button('disk', 'Retry loading plugins', () => send('reloadPlugins'), icon('reload'), el('span'));
+    disk.hidden = true;
+    const chip = el('div', { className: 'plugin' }, power, open, disk);
     if (plugin.sidechainInput) {
       const feed = button('sidechain', 'Sidechain input', (node) => openSidechainMenu(node, track, slot),
         `sc: ${plugin.sidechain || 'none'}`);
@@ -161,6 +163,26 @@ function pluginList(track, plugins) {
   return list;
 }
 
+function soloTrack(track, exclusive) {
+  if (exclusive) send('soloOnly', { track });
+  else send('setSolo', { track, on: !trackFor(track).solo });
+}
+
+// A rebuild can fail or disappear while the previous build keeps playing.
+// Keep its warning on the slot until the host reports that it matches again.
+function updateDiskStatus(disk, slot) {
+  const missing = slot.diskStatus === 'missing';
+  const label = missing ? 'Missing' : slot.diskStatus === 'changed' ? 'Changed' : '';
+  if (disk.lastChild.textContent === label) return;
+  disk.hidden = !label;
+  disk.lastChild.textContent = label;
+  if (!label) return;
+  disk.classList.toggle('missing', missing);
+  const action = missing ? 'Restore the file, then click to reload all plugins.' : 'Click to reload all plugins.';
+  disk.title = `${slot.name} is ${slot.diskStatus} on disk. The previous build is loaded. ${action}`;
+  disk.setAttribute('aria-label', disk.title);
+}
+
 function buildStrip(index) {
   const master = index === 'master';
   const track = trackFor(index);
@@ -176,7 +198,7 @@ function buildStrip(index) {
     name.title = 'Double-click to rename';
     name.addEventListener('dblclick', () => rename(name, index));
     mute = button('mute', 'Mute (M)', () => send('setMute', { track: index, on: !trackFor(index).mute }), 'M');
-    solo = button('solo', 'Solo (S)', () => send('setSolo', { track: index, on: !trackFor(index).solo }), 'S');
+    solo = button('solo', 'Solo (S) • Shift-click for this track only', (_, event) => soloTrack(index, event.shiftKey), 'S');
     title.append(mute, solo, button('icon', 'Track actions', (node) => openMenu(node, [
       menuItem('Rename track', '', () => rename(name, index)),
       el('hr'),
@@ -205,6 +227,7 @@ function buildStrip(index) {
         const chip = plugins.children[i];
         chip.classList.toggle('bypassed', Boolean(slot.bypass));
         pressed(chip.firstChild, slot.bypass);
+        updateDiskStatus(chip.querySelector('.disk'), slot);
       });
     },
   };
@@ -379,6 +402,12 @@ function showTransport() {
   pressed($('loopOn'), state.loop.on);
   show($('loopFrom'), Number((state.loop.start / state.beatsPerBar + 1).toFixed(4)));
   show($('loopBars'), Number(((state.loop.end - state.loop.start) / state.beatsPerBar).toFixed(4)));
+
+  const { render, loop } = state;
+  const differs = loop.on && render?.beats != null &&
+    (Math.abs(render.from - loop.start) > 1e-6 || Math.abs(render.beats - (loop.end - loop.start)) > 1e-6);
+  $('renderRange').hidden = !differs;
+  if (differs) $('renderRange').textContent = 'Render · ' + rangeText(render.from, render.beats);
 }
 
 function sameChain(a, b) {
@@ -395,12 +424,13 @@ function sameClips(left, right) {
     const other = right[j];
     return clip.at === other.at && clip.length === other.length && clip.name === other.name && clip.loop === other.loop
       && clip.wave === other.wave && clip.sourceLength === other.sourceLength && clip.room === other.room
-      && JSON.stringify(clip.notes) === JSON.stringify(other.notes);
+      && sameNotes(clip.notes, other.notes);
   });
 }
 
 function onState(latest) {
   const previous = state;
+  if (previous && latest.noteRevision < previous.noteRevision) return;
   state = latest;
   if (state.name !== previous?.name || state.unsaved !== previous?.unsaved || state.file !== previous?.file) {
     document.title = `dawbox: ${state.name}`;
@@ -737,24 +767,46 @@ const files = [
   ['Save as…', 'Shift+S', 'chooseSaveAs'], ['Reload from disk', 'R', 'reload'],
 ];
 
+function rangeText(from, beats) {
+  const bars = tidy(beats / state.beatsPerBar);
+  return `${bars} ${bars === 1 ? 'bar' : 'bars'} from bar ${tidy(from / state.beatsPerBar + 1)}`;
+}
+
+// Setting the range changes the scenario. It doesn't overwrite any files.
+function renderOptions() {
+  const { loop, render } = state;
+  return [
+    el('strong', { textContent: 'Render range' }),
+    el('p', { textContent: rangeText(render.from, render.beats) + (render.tail ? ` + ${tidy(render.tail)} s tail` : '') }),
+    menuItem('Use loop for render', rangeText(loop.start, loop.end - loop.start), () => send('renderOneLoop')),
+  ];
+}
+
+$('renderRange').addEventListener('click', () => openMenu($('renderRange'), renderOptions()));
 $('file').addEventListener('click', () => {
-  openMenu($('file'), files.map(([name, key, action]) => {
+  const rows = files.map(([name, key, action]) => {
     const item = menuItem(name, shortcut + key, () => send(action));
     item.disabled = action === 'reload' && !state.file;
     return item;
-  }));
+  });
+  if (!$('renderRange').hidden) rows.push(el('hr'), ...renderOptions());
+  openMenu($('file'), rows);
 });
 
 $('help').addEventListener('click', () => {
   const shortcuts = [
     ['Play / stop', 'Space'], ['Back to start', 'Home'], ['Loop on / off', 'L'], ['Plugin library', 'P'],
     ['Set loop', 'Drag ruler'], ['Loop an audio clip', 'Click clip'], ['Reset a fader', 'Double-click'],
-    ['Mute / solo active track', 'M / S'], ['Set gain or pan', 'Click value'], ['Bypass a plugin', 'Power button'], ['Reset peak hold', 'Click peak'],
+    ['Mute / solo active track', 'M / S'], ['Solo just this track', 'Shift + S'],
+    ['Set gain or pan', 'Click value'], ['Bypass a plugin', 'Power button'], ['Reset peak hold', 'Click peak'],
     ['Move selected notes', 'Arrows'], ['Transpose an octave', 'Shift + ↑ / ↓'],
     ['Zoom piano roll', shortcut + 'scroll'], ['Undo note edit', shortcut + 'Z'], ['Close', 'Esc'],
   ];
   const rows = shortcuts.map(([action, key]) => el('div', { className: 'hint' }, action, el('kbd', { textContent: key })));
-  rows.push(el('hr'), el('p', { textContent: 'To compare two builds, install the second with a label. Put each build on its own track and use Solo to hear one at a time.' }));
+  rows.push(el('hr'),
+    el('p', { textContent: 'Put two builds on separate tracks. Shift-click S to switch between them.' }),
+    el('p', { textContent: 'Click Missing or Changed on a plugin to retry loading from disk.' }),
+    el('p', { textContent: 'If the render differs from the loop, click its range below to match them before saving.' }));
   openMenu($('help'), rows, 'help');
 });
 
@@ -842,7 +894,8 @@ window.addEventListener('keydown', (event) => {
     return;
   } else if (!command && (key === 'm' || key === 's')) {
     if (activeTrack === null) showStatus('Choose a track first.', 'notice');
-    else if (!event.repeat) strips[activeTrack].node.querySelector(key === 'm' ? '.mute' : '.solo').click();
+    else if (!event.repeat && key === 's') soloTrack(activeTrack, event.shiftKey);
+    else if (!event.repeat) strips[activeTrack].node.querySelector('.mute').click();
   } else if (!command && key === 'p') {
     $('library').click();
   } else if (!command && key === 'l') {

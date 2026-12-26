@@ -66,12 +66,14 @@ if (typeof window.__JUCE__ === 'undefined') {
     file: '/Users/me/scenarios/four-bars.json',
     name: 'four-bars',
     unsaved: false,
+    noteRevision: 0,
     sampleRate: 48000,
     tempo: 120,
     timeSignature: [4, 4],
     beatsPerBar: 4,
     length: 16,
     loop: { on: true, start: 0, end: 16 },
+    render: { from: 0, beats: 16, tail: 2 },
     tracks: [
       { name: 'Keys', gain: -3, pan: 0, clips: [clip('keys.wav', 0, 16)], plugins: [plugin('REM'), plugin('Ducker', '', 'Drums')] },
       { name: 'Drums', gain: 0, pan: 0.2, clips: [clip('drums.wav', 0, null, true)], plugins: [] },
@@ -133,15 +135,28 @@ if (typeof window.__JUCE__ === 'undefined') {
     setPan: (command) => (trackFor(command).pan = command.pan),
     setMute: (command) => (trackFor(command).mute = command.on),
     setSolo: (command) => (trackFor(command).solo = command.on),
+    soloOnly(command) {
+      state.tracks.forEach((track, i) => (track.solo = i === command.track));
+      trackFor(command).mute = false;
+    },
     setBypass: (command) => (trackFor(command).plugins[command.slot].bypass = command.on),
     new() {
       histories.clear();
       playing = false;
       beat = 0;
       Object.assign(state, { file: '', name: 'Untitled', unsaved: false, tempo: 120, length: 4,
-        loop: { on: false, start: 0, end: 16 }, tracks: [], master: { gain: 0, plugins: [] } });
+        loop: { on: false, start: 0, end: 16 }, render: { from: 0, beats: null, tail: 0 },
+        tracks: [], master: { gain: 0, plugins: [] } });
     },
     refreshPlugins() {},
+    reloadPlugins() {
+      for (const item of everyPlugin()) delete item.diskStatus;
+    },
+    renderOneLoop() {
+      if (!state.loop.on) throw new Error('Turn on a loop before using it for the render.');
+      state.render.from = 0;
+      state.render.beats = null;
+    },
     chooseInstall(command) {
       const chosen = plugin('New build', command.label);
       state.available = state.available.filter((each) => each.path !== chosen.path);
@@ -199,6 +214,7 @@ if (typeof window.__JUCE__ === 'undefined') {
 
     setNotes(command) {
       const history = historyOf(command);
+      if (command.revision !== undefined) state.noteRevision = command.revision;
       const before = trackFor(command).clips[command.clip].notes;
       if (JSON.stringify(before) === JSON.stringify(command.notes)) return;
 
@@ -231,7 +247,7 @@ if (typeof window.__JUCE__ === 'undefined') {
     showPluginFolder: () => {},
   };
 
-  const quiet = new Set(['new', 'chooseInstall', 'removeInstalled', 'refreshPlugins', 'play', 'stop', 'toggle', 'locate', 'save', 'reload', 'chooseSaveAs', 'chooseOpen', 'openEditor', 'showPluginFolder', 'holdKey']);
+  const quiet = new Set(['new', 'chooseInstall', 'removeInstalled', 'refreshPlugins', 'reloadPlugins', 'play', 'stop', 'toggle', 'locate', 'save', 'reload', 'chooseSaveAs', 'chooseOpen', 'openEditor', 'showPluginFolder', 'holdKey']);
 
   function run(command) {
     let problem = '';
@@ -247,6 +263,10 @@ if (typeof window.__JUCE__ === 'undefined') {
 
     // The answer comes a moment later, and what went wrong after it, as from the real one.
     const answer = JSON.parse(JSON.stringify(state));
+    if (answer.loop.on && answer.render.beats === null) {
+      answer.render.from = answer.loop.start;
+      answer.render.beats = answer.loop.end - answer.loop.start;
+    }
 
     setTimeout(() => {
       emit('state', answer);

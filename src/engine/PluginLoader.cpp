@@ -7,8 +7,8 @@
  #include <juce_audio_processors/juce_audio_processors.h>
 #endif
 
+#include <sys/stat.h>
 #if JUCE_LINUX
- #include <sys/stat.h>
  #include <sys/utsname.h>
 #endif
 
@@ -95,40 +95,39 @@ juce::Array<juce::File> binariesOf (const juce::File& bundle)
    #endif
 }
 
-namespace
-{
-
-/** When a file was last written, in milliseconds. */
-juce::int64 lastWritten (const juce::File& file)
-{
-   #if JUCE_LINUX
-    // JUCE gives this in whole seconds on Linux, and two builds can be made
-    // within one second, so the file system is asked directly.
-    struct stat info;
-
-    if (::stat (file.getFullPathName().toRawUTF8(), &info) != 0)
-        return 0;
-
-    return static_cast<juce::int64> (info.st_mtim.tv_sec) * 1000 + info.st_mtim.tv_nsec / 1000000;
-   #else
-    return file.getLastModificationTime().toMilliseconds();
-   #endif
-}
-
-} // namespace
-
 juce::String buildStampOf (const juce::File& bundle)
 {
     juce::int64 newest = 0;
     juce::int64 size = 0;
 
-    for (const auto& binary : binariesOf (bundle))
+    // A swap can preserve both size and modification time. Include the
+    // identity of the bundle and each binary without reading their contents
+    // on every poll. Order must be stable for bundles with several binaries.
+    auto identity = juce::String::toHexString (bundle.getFileIdentifier());
+    auto binaries = binariesOf (bundle);
+    binaries.sort();
+
+    for (const auto& binary : binaries)
     {
-        newest = juce::jmax (newest, lastWritten (binary));
-        size += binary.getSize();
+        struct stat info {};
+        if (::stat (binary.getFullPathName().toRawUTF8(), &info) != 0)
+            return {};
+
+       #if JUCE_LINUX
+        const auto modified = info.st_mtim;
+        const auto changed = info.st_ctim;
+       #else
+        const auto modified = info.st_mtimespec;
+        const auto changed = info.st_ctimespec;
+       #endif
+        newest = juce::jmax (newest, static_cast<juce::int64> (modified.tv_sec) * 1000 + modified.tv_nsec / 1000000);
+        size += info.st_size;
+        identity << "-" << juce::String::toHexString (info.st_ino)
+                 << "-" << juce::String::toHexString (changed.tv_sec) << "-" << juce::String::toHexString (changed.tv_nsec);
     }
 
-    return size == 0 ? juce::String() : juce::String::toHexString (newest) + "-" + juce::String::toHexString (size);
+    return size == 0 ? juce::String() : juce::String::toHexString (newest) + "-" + juce::String::toHexString (size)
+                                        + "-" + juce::String::toHexString (identity.hashCode64());
 }
 
 void copyBundle (const juce::File& source, const juce::File& destination)
@@ -158,7 +157,9 @@ void copyBundle (const juce::File& source, const juce::File& destination)
 
     const auto output = copy.readAllProcessOutput();
 
-    if (copy.getExitCode() != 0 || ! unfinished.moveFileTo (destination))
+    // The copy can close its output pipe before it exits. JUCE reports
+    // a zero status for a process that is still running.
+    if (! copy.waitForProcessToFinish (-1) || copy.getExitCode() != 0 || ! unfinished.moveFileTo (destination))
     {
         unfinished.deleteRecursively();
         throw Failure ("Couldn't copy the plugin to " + destination.getFullPathName() + (output.isEmpty() ? juce::String() : ": " + output.trim()));

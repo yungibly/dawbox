@@ -21,6 +21,7 @@ def exercise(page):
     page.goto("http://dawbox.test/index.html")
     press = page.keyboard.press
     expect = page.wait_for_function
+
     def first(selector):
         return page.locator(selector).first
 
@@ -49,8 +50,12 @@ def exercise(page):
     assert page.evaluate("state.tracks[0].gain === -6.5")
     press("s")
     expect("state.tracks[0].solo && document.querySelectorAll('.silent').length >= 3")
-    press("m")
-    expect("!state.tracks[0].mute")
+    page.locator(".solo").nth(1).click()
+    expect("state.tracks[0].solo && state.tracks[1].solo")
+    press("Shift+s")
+    expect("!state.tracks[0].solo && state.tracks[1].solo")
+    first(".solo").click(modifiers=["Shift"])
+    expect("state.tracks[0].solo && !state.tracks[0].mute && !state.tracks[1].solo")
     first(".power").click()
     expect("state.tracks[0].plugins[0].bypass && document.querySelector('.bypassed')")
     assert page.evaluate("window.original === document.querySelector('canvas')")
@@ -61,6 +66,20 @@ def exercise(page):
     page.click(".sidechain")
     page.get_by_role("button", name="None", exact=True).click()
     expect("!state.tracks[0].plugins[1].sidechain")
+
+    # Updates on disk must not replace live controls or disappear with a notice.
+    page.evaluate("""() => {
+        const latest = JSON.parse(JSON.stringify(state));
+        latest.tracks[0].plugins[0].diskStatus = 'changed';
+        latest.tracks[0].plugins[1].diskStatus = 'missing';
+        window.liveEditor = document.querySelector('.editor');
+        onState(latest);
+        showStatus();
+    }""")
+    assert page.locator(".disk:visible").all_text_contents() == ["Changed", "Missing"]
+    assert page.evaluate("window.liveEditor === document.querySelector('.editor')")
+    first(".disk:visible").click()
+    expect("!document.querySelector('.disk:not([hidden])')")
 
     # Seek and loop from the ruler in both directions.
     rect = page.locator("#ruler").bounding_box()
@@ -73,6 +92,12 @@ def exercise(page):
     page.mouse.move(start, y)
     page.mouse.up()
     expect("state.loop.start === 4 && state.loop.end === 12")
+    expect("!$('renderRange').hidden")
+    assert page.evaluate("state.render.from === 0 && state.render.beats === 16")
+    page.click("#renderRange")
+    page.get_by_role("button", name="Use loop for render").click()
+    expect("state.render.from === 4 && state.render.beats === 8 && state.render.tail === 2")
+    assert page.locator("#renderRange").is_hidden()
     page.mouse.click(start + rect["width"] * 5 / 8, y)  # Beat 14 is outside the loop.
     press("Space")
     expect("$('play').classList.contains('playing')")
@@ -81,6 +106,7 @@ def exercise(page):
     expect("!$('play').classList.contains('playing')")
     first(".clip").click()
     expect("state.loop.start === 0 && state.loop.end === 16")
+    assert page.evaluate("state.render.from === 0 && state.render.beats === 16 && $('renderRange').hidden")
     press("l")
     expect("!state.loop.on")
     press("Space")
@@ -103,6 +129,20 @@ def exercise(page):
     # The editor and the track thumbnail follow note changes and undo.
     first(".clip.notes").click()
     expect("dawboxSelfTest().notes === 8")
+    # At the native minimum size the sticky ruler and the roll must leave
+    # room for power and editor buttons on the track being edited.
+    for width, height in [(760, 360), (740, 320)]:
+        page.set_viewport_size({"width": width, "height": height})
+        expect("""['.power', '.editor'].every(selector => {
+            const button = document.querySelector('.track.active ' + selector);
+            const b = button.getBoundingClientRect();
+            return b.top >= $('ruler-row').getBoundingClientRect().bottom &&
+                b.bottom <= $('notes').getBoundingClientRect().top &&
+                button.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2));
+        })""")
+    page.click(".track.active .power")
+    expect("state.tracks[2].plugins[0].bypass && editing.track === 2")
+    page.set_viewport_size({"width": 1120, "height": 640})
     press("Control+a")
     press("ArrowUp")
     expect("openClip().notes[0].note === 58")
@@ -144,6 +184,36 @@ def exercise(page):
     page.click("#addInstrument")
     press("Enter")
     expect("state.tracks.length === 1 && state.tracks[0].clips[0].notes.length === 1")
+
+    # Type two notes before the first reply and a third between replies.
+    # Defer only the mock's setNotes calls. Its normal holdKey snapshots
+    # also arrive while edits are pending, just as on a slow desktop.
+    first(".clip.notes").click()
+    page.evaluate("""() => {
+        const sendNow = backend.emitEvent;
+        const queue = [];
+        backend.emitEvent = (event, command) => {
+            if (command.do === 'setNotes') queue.push(JSON.parse(JSON.stringify(command)));
+            else sendNow(event, command);
+        };
+        window.deliverNote = () => sendNow('command', queue.shift());
+        window.endDelay = () => { backend.emitEvent = sendNow; };
+        addNote({note: 61, at: 0});
+        addNote({note: 62, at: 0});
+        deliverNote();
+    }""")
+    expect("openClip().notes.length === 2")
+    page.evaluate("""() => {
+        addNote({note: 63, at: 0});
+        deliverNote();
+        deliverNote();
+        endDelay();
+    }""")
+    expect("openClip().notes.at(-1).note === 63")
+    assert page.evaluate("openClip().notes.map(n => n.note)") == [60, 61, 62, 63]
+    assert page.evaluate("!editing.pending && sameNotes(editing.notes, openClip().notes)")
+    page.click("#notes-close")
+
     page.click("#addAudio")
     expect("state.tracks.length === 2")
     # A looping audio source and a simultaneous note clip both stay reachable.

@@ -56,10 +56,10 @@ public:
         build has settled: the moment to send { "do": "reloadPlugins" }. It is
         true once for each change, so a build that won't load isn't retried
         for ever. Meant to be asked about once a second. */
-    bool havePluginsChangedOnDisk();
+    bool havePluginsChangedOnDisk (bool* statusChanged = nullptr);
 
     bool usesPlugin (const juce::File& bundle) const;
-    bool hasUnsavedChanges() const { return dirty; }
+    bool hasUnsavedChanges() const { return dirty || (session && session->hasPluginEdits()); }
     juce::File getFile() const { return file; }
 
     /** Track -1 is the master. Null if there is no such plugin. The pointer is
@@ -110,10 +110,12 @@ private:
     };
 
     std::map<std::pair<int, size_t>, NoteHistory> noteHistory;  // by track and clip
+    int noteRevision = 0;  // most recent edit acknowledged to the page
 
     // Which build of each plugin the session is running, to notice a rebuild.
-    juce::StringArray stampsOnDisk() const;
+    static juce::StringArray stampsOnDisk (const Scenario&);
     juce::StringArray loadedStamps;   // as they were when the session was built
+    juce::StringArray observedStamps; // most recent check, including missing binaries
     juce::StringArray settlingStamps; // a change seen once, waiting to be seen again unchanged
     juce::StringArray reportedStamps; // a change already reported
 

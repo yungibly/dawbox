@@ -69,6 +69,9 @@ juce::var renderReport (const dawbox::RenderInfo& result)
             settings->setProperty (name, value);
 
         entry->setProperty ("params", settings);
+        if (! plugin.automated.isEmpty())
+            entry->setProperty ("automated", plugin.automated);
+
         plugins.add (entry);
     }
 

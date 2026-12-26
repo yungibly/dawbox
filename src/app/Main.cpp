@@ -353,9 +353,17 @@ private:
             metersDirty = false;
         }
 
-        // About once a second: has a plugin in the session been rebuilt?
-        if (++ticks % 30 == 0 && controller.havePluginsChangedOnDisk())
-            reloadPlugins();
+        ++ticks;
+
+        // Web view and editor work can delay a timer callback. Count actual
+        // elapsed time so the rebuild check still runs about once a second.
+        const auto now = juce::Time::getMillisecondCounter();
+        if (now - lastBuildCheck >= 1000)
+        {
+            lastBuildCheck = now;
+            if (controller.havePluginsChangedOnDisk())
+                reloadPlugins();
+        }
     }
 
     /** Swaps every plugin for the build that is on disk now. Their states carry
@@ -465,8 +473,15 @@ private:
 
         const juce::File bundle (controller.getState()["tracks"][0]["plugins"][0]["path"].toString());
 
+        const auto before = dawbox::buildStampOf (bundle);
         for (const auto& binary : dawbox::binariesOf (bundle))
-            binary.setLastModificationTime (juce::Time::getCurrentTime());
+            binary.setLastModificationTime (binary.getLastModificationTime() + juce::RelativeTime::seconds (3.0));
+
+        if (dawbox::buildStampOf (bundle) == before)
+        {
+            std::cerr << "[selftest] could not change the scratch plugin timestamp" << std::endl;
+            selfTestFailed = true;
+        }
     }
 
     /** Runs something that may fail, and tells the page if it did. */
@@ -745,8 +760,16 @@ private:
     /** For DAWBOX_SELFTEST: asks the page itself what it has on screen, prints
         the answer, and quits. It is how the real window can be checked with
         nobody looking at it. */
-    void reportWhatThePageDrew()
+    void reportWhatThePageDrew (int retries = 30)
     {
+        // Allow slow runners to deliver both build checks and reopen the
+        // editor. The assertion below must still see exactly one reload.
+        if (environment ("DAWBOX_SELFTEST") == "reload" && reloads == 0 && ! selfTestFailed && retries > 0)
+        {
+            juce::Timer::callAfterDelay (400, [this, retries] { reportWhatThePageDrew (retries - 1); });
+            return;
+        }
+
         if (auto* device = devices.getCurrentAudioDevice())
             std::cout << "[selftest] audio: " << device->getName() << " at " << device->getCurrentSampleRate() << " Hz, "
                       << device->getCurrentBufferSizeSamples() << " samples a buffer, asked for audio " << callbacks.load()
@@ -830,7 +853,7 @@ private:
     juce::ScopedMessageBox question;
 
     juce::String problem;  // something that went wrong, waiting to be shown
-    int ticks = 0;
+    juce::uint32 ticks = 0, lastBuildCheck = 0;
     int reloads = 0;  // how many times a rebuilt plugin has been switched to
     bool pageReady = false;
     int decayTicks = 0;

@@ -23,7 +23,17 @@ It installs a local archive and a labelled VST3, upgrades the package, checks
 that the build is still loadable and removable, opens the window silently,
 then uninstalls. The original VST3 stays in the build tree.
 
-## Publish
+## Source installs
+
+Until the project has approved binary distribution terms the tap can point
+directly at the two existing public source archives. Use a tested commit
+that has already been pushed. From that checkout run
+`python3 packaging/formula.py dist 0.2.0 --source > ../homebrew-tap/Formula/dawbox.rb`.
+Review the pinned revisions and checksums in the tap PR. Homebrew builds
+only the tool and window locally, using the same package layout. The
+formula version is `0.2.0-rc1` so a later binary release upgrades normally.
+
+## Publish binaries
 
 1. Set the project version in `CMakeLists.txt`. Include the project's approved
    distribution terms in `LICENSE` and check the JUCE and bundled dependency

@@ -12,11 +12,13 @@ can resolve to a different, system-registered copy.
 
 ## Get started
 
-For a [source build](#setting-up-on-a-new-machine), replace `dawbox` below
-with `build/release/dawbox`. See [Homebrew packaging](docs/releasing.md)
-for the tested layout, supported systems and uninstall behavior.
+The [Homebrew formula](docs/releasing.md) builds the window and CLI from
+pinned source. Install Xcode on macOS or the [Linux development packages](#setting-up-on-a-new-machine)
+first. The initial build takes several minutes. For a manual build, replace
+`dawbox` below with `build/release/dawbox`.
 
 ```sh
+brew install yungibly/tap/dawbox
 dawbox gui
 dawbox gui session.json
 ```
@@ -24,6 +26,11 @@ dawbox gui session.json
 Choose **Add audio**, select a loop, then use **+ Plugin** on the track to pick
 a VST3. For an instrument, **Add instrument** creates a track with a held C3.
 Space starts and stops playback. Click the scenario name to save.
+
+**To remove Dawbox**, quit the app and run `brew uninstall dawbox`. This
+also removes the private plugin copies inside the installation. Keep your
+originals, saved scenarios and renders elsewhere. A library you explicitly
+choose with `DAWBOX_PLUGINS` survives an uninstall.
 
 ## Commands
 
@@ -439,7 +446,7 @@ On Linux (Ubuntu or Debian) it needs the compiler, the build tools and the
 libraries JUCE is built on:
 
 ```bash
-sudo apt install clang cmake ninja-build libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgl1-mesa-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+sudo apt install build-essential pkg-config clang cmake ninja-build libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
 ```
 
 It is built with clang there, as on the Mac, unless `CXX` names another
